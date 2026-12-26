@@ -1,0 +1,719 @@
+/// Clot (`clot`) CLI — drop-in pre-commit + gitleaks replacement in Blood (`libc.so.6`-only).
+namespace clot
+
+priv fn out_str(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("clot: stdout write failed")
+        }
+    }
+}
+
+priv fn err_str(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+priv fn flag_val(args: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name { return .Some(args[i + 1].clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    out_str("clot 0.0.1 (Blood 0.0.22)\n")
+    out_str("Usage:\n")
+    out_str("  clot --version | -V\n")
+    out_str("  clot --help | -h\n")
+    out_str("  clot run [--repo DIR] [--all-files] [--fix] [--no-cache] [--sandbox] [--cache-dir DIR] [--json]\n")
+    out_str("  clot scan [DIR|FILE] [--json]\n")
+    out_str("  clot install [--repo DIR] [--bin PATH]\n")
+    out_str("  clot uninstall [--repo DIR]\n")
+    out_str("  clot cache <dir|clean> [--cache-dir DIR]\n")
+    out_str("  clot mcp serve\n")
+    out_str("  clot bench-core [--iters N] [--json]\n")
+}
+
+priv fn skip_dir_name(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "node_modules" || name == "__pycache__" || name == "target" || name == ".venv"
+}
+
+priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let cur = if rel_prefix.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_prefix) }
+    let entries = std.sys.Fs.list(cur) catch {
+        std.sys.IoError { .. } => { return }
+    }
+    for e in entries {
+        if skip_dir_name(e.name) { continue }
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { std.path.join(rel_prefix, e.name) }
+        if e.kind is .Dir {
+            walk_files_rec(base_dir, rel, mut out)
+        } else if e.kind is .File {
+            out.push(move rel)
+        }
+    }
+}
+
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs, ClotFsSys } {
+    if !clot_fs_exists_fast(path) {
+        return .None
+    }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(move txt)
+}
+
+priv fn load_repo_config(repo_dir: str) -> clot.core.ClotConfig needs { std.sys.Fs, ClotFsSys } {
+    let cfg_path = std.path.join(repo_dir, ".pre-commit-config.yaml")
+    let parsed = if read_optional_text(cfg_path) is .Some(cfg) {
+        if cfg.is_empty() {
+            clot.core.default_config()
+        } else {
+            clot.core.parse_precommit_yaml(cfg)
+        }
+    } else {
+        clot.core.default_config()
+    }
+    let gl_path = std.path.join(repo_dir, ".gitleaks.toml")
+    if read_optional_text(gl_path) is .Some(gl_text) {
+        if !gl_text.is_empty() {
+            let extra = clot.core.parse_gitleaks_toml_allowlist(gl_text)
+            for p in extra {
+                parsed.allowlist_paths.push(p.clone())
+            }
+        }
+    }
+    parsed
+}
+
+priv fn clone_issue(it: clot.core.HookIssue) -> clot.core.HookIssue {
+    clot.core.HookIssue {
+        hook_id: it.hook_id.clone()
+        path: it.path.clone()
+        line: it.line
+        message: it.message.clone()
+        fixed: it.fixed
+    }
+}
+
+priv fn builtin_ext_matches(hook_id: str, path: str, files_pat: str) -> bool {
+    if !files_pat.is_empty() { return true }
+    if hook_id == "check-json" { return path.ends_with(".json") }
+    if hook_id == "check-toml" { return path.ends_with(".toml") }
+    if hook_id == "check-yaml" { return path.ends_with(".yaml") || path.ends_with(".yml") }
+    true
+}
+
+priv fn cmd_run(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, ClotFsSys, ClotSandboxSys } {
+    let t0 = std.perf.now_ns()
+    let repo_dir = flag_val(args, "--repo") ?? "."
+    let all_files = has_flag(args, "--all-files")
+    let auto_fix = has_flag(args, "--fix")
+    let no_cache = has_flag(args, "--no-cache")
+    let use_sandbox = has_flag(args, "--sandbox")
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+
+    let cfg = load_repo_config(repo_dir)
+    let paths: Vec<str> = []
+    let oids: Vec<str> = []
+
+    if all_files {
+        walk_files_rec(repo_dir, "", mut paths)
+        for _ in paths {
+            oids.push("")
+        }
+    } else {
+        let staged = read_staged_entries(repo_dir) catch {
+            clot.core.GitIndexError { .. } => {
+                let fallback: Vec<clot.core.IndexEntry> = []
+                fallback
+            }
+        }
+        for e in staged {
+            if e.stage == 0u8 {
+                paths.push(e.path.clone())
+                oids.push(e.oid_hex.clone())
+            }
+        }
+    }
+
+    let issues: Vec<clot.core.HookIssue> = []
+    let cache_hits: u64 = 0
+    let files_checked: u64 = 0
+    let files_fixed: u64 = 0
+    let ext_failed: bool = false
+
+    // Repo-level checks: no-commit-to-branch & check-case-conflict
+    for h in cfg.hooks {
+        if h.id == "no-commit-to-branch" {
+            let head_path = std.path.join(repo_dir, ".git/HEAD")
+            if read_optional_text(head_path) is .Some(head_txt) {
+                if !head_txt.is_empty() && clot.core.is_protected_branch(head_txt, cfg.protected_branches) {
+                    let br = current_branch(repo_dir)
+                    issues.push(clot.core.HookIssue {
+                        hook_id: "no-commit-to-branch"
+                        path: ".git/HEAD"
+                        line: 1
+                        message: "direct commit to protected branch '${br}' blocked"
+                        fixed: false
+                    })
+                }
+            }
+        } else if h.id == "check-case-conflict" {
+            let cc = clot.core.check_case_conflicts(paths)
+            for ci in cc {
+                issues.push(clone_issue(ci))
+            }
+        }
+    }
+
+    // Load compact verdict index in 1 syscall when caching is active
+    let use_cas = !no_cache && !auto_fix
+    let idx = if use_cas {
+        cas_index_load(cache_dir, cfg.config_blake3_hex)
+    } else {
+        VerdictIndex { data: [], count: 0 }
+    }
+    let new_digests: Vec<[u8; 32]> = []
+
+    // Single-file builtin hooks loop
+    let fi: u64 = 0
+    while fi < paths.len() {
+        let rel = paths[fi]
+        let oid = oids[fi]
+
+        // Fast-path: check combined file verdict in 0-alloc O(log N) binary search
+        let cached = if use_cas && !oid.is_empty() {
+            let dig = verdict_digest_bytes(cfg.config_blake3_hex, "__file__", oid)
+            cas_index_contains_digest(idx, dig)
+        } else {
+            false
+        }
+
+        if cached {
+            cache_hits += 1
+            fi += 1
+            continue
+        }
+
+        let buf = read_working_file(repo_dir, rel) catch {
+            clot.core.GitIndexError { .. } => {
+                fi += 1
+                continue
+            }
+        }
+
+        let blob_key = if !oid.is_empty() {
+            oid.clone()
+        } else {
+            blob_blake3_hex(buf.view_of())
+        }
+
+        if use_cas && oid.is_empty() {
+            if cas_index_contains(idx, cfg.config_blake3_hex, "__file__", blob_key) {
+                cache_hits += 1
+                fi += 1
+                continue
+            }
+        }
+
+        files_checked += 1
+        let cur_bytes = buf
+        let file_ok = true
+        let file_modified = false
+
+        for h in cfg.hooks {
+            if !h.is_builtin { continue }
+            if h.id == "no-commit-to-branch" || h.id == "check-case-conflict" { continue }
+            if !builtin_ext_matches(h.id, rel, h.files_pat) {
+                continue
+            }
+            if !clot.core.should_check_path(rel, h.files_pat, h.exclude_pat, cfg.allowlist_paths) {
+                continue
+            }
+            let res = clot.core.run_builtin_hook(h.id, rel, cur_bytes.view_of(), auto_fix, h.max_kb)
+            if !res.ok {
+                file_ok = false
+            }
+            for iss in res.issues {
+                issues.push(clone_issue(iss))
+            }
+            if res.fixed_bytes is .Some(fb) {
+                cur_bytes = fb
+                file_modified = true
+            }
+        }
+
+        if file_modified && auto_fix {
+            let full = std.path.join(repo_dir, rel)
+            cas_write_fixed_file_durable(full, cur_bytes.view_of()) catch {
+                std.sys.IoError { kind, .. } => {
+                    err_str("clot: failed to write fixed file ${rel}: ${kind}")
+                    file_ok = false
+                }
+            }
+            files_fixed += 1
+        }
+
+        if file_ok && use_cas {
+            let dig = verdict_digest_bytes(cfg.config_blake3_hex, "__file__", blob_key)
+            new_digests.push(dig)
+        }
+
+        fi += 1
+    }
+
+    // Atomically persist new verdicts in one durable write
+    if use_cas && new_digests.len() > 0 {
+        cas_index_save_durable(cache_dir, cfg.config_blake3_hex, idx, new_digests) catch {
+            std.sys.IoError { kind, .. } => {
+                err_str("clot: cache save warning (${kind})")
+            }
+        }
+    }
+
+    // External hooks (with optional fail-closed Linux Landlock sandbox)
+    for h in cfg.hooks {
+        if h.is_builtin { continue }
+        if h.entry.is_empty() { continue }
+        let matched: Vec<str> = []
+        for p in paths {
+            if clot.core.should_check_path(p, h.files_pat, h.exclude_pat, cfg.allowlist_paths) {
+                matched.push(p.clone())
+            }
+        }
+        if matched.len() == 0 { continue }
+        let rc = run_external_hook(h.entry, matched, repo_dir, use_sandbox)
+        if rc != 0u8 {
+            ext_failed = true
+            issues.push(clot.core.HookIssue {
+                hook_id: h.id.clone()
+                path: repo_dir.clone()
+                line: 0
+                message: "external hook exited with code ${rc}"
+                fixed: false
+            })
+        }
+    }
+
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    let ok = issues.len() == 0 && !ext_failed
+
+    if json_mode {
+        let ok_s = if ok { "true" } else { "false" }
+        let sb = std.bytes.Bytes.with_capacity(256)
+        sb.push_str("{\"ok\":")
+        sb.push_str(ok_s)
+        sb.push_str(",\"files_total\":")
+        sb.push_u64(paths.len())
+        sb.push_str(",\"files_checked\":")
+        sb.push_u64(files_checked)
+        sb.push_str(",\"cache_hits\":")
+        sb.push_u64(cache_hits)
+        sb.push_str(",\"files_fixed\":")
+        sb.push_u64(files_fixed)
+        sb.push_str(",\"issues_count\":")
+        sb.push_u64(issues.len())
+        sb.push_str(",\"elapsed_us\":")
+        sb.push_u64(elapsed_us)
+        sb.push_str(",\"issues\":[")
+        let ii: u64 = 0
+        while ii < issues.len() {
+            if ii > 0 { sb.push_str(",") }
+            let it = issues[ii]
+            sb.push_str("{\"hook\":\"")
+            sb.push_str(json_escape(it.hook_id))
+            sb.push_str("\",\"path\":\"")
+            sb.push_str(json_escape(it.path))
+            sb.push_str("\",\"line\":")
+            sb.push_u64(it.line)
+            sb.push_str(",\"message\":\"")
+            sb.push_str(json_escape(it.message))
+            sb.push_str("\"}")
+            ii += 1
+        }
+        sb.push_str("]}\n")
+        let js = sb.to_str() catch { std.Malformed { .. } => "{}\n" }
+        out_str(js)
+    } else if ok {
+        out_str("clot: passed (${paths.len()} files, ${cache_hits} cached, ${elapsed_us} us)\n")
+    } else {
+        for it in issues {
+            err_str("[${it.hook_id}] ${it.path}:${it.line}: ${it.message}")
+        }
+        err_str("clot: failed (${issues.len()} issues in ${elapsed_us} us)")
+    }
+
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_scan(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let target = "."
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if !a.starts_with("-") {
+            target = a.clone()
+            break
+        }
+        i += 1
+    }
+
+    let files_scanned: u64 = 0
+    let total_findings: u64 = 0
+    let sb = std.bytes.Bytes.with_capacity(256)
+
+    // Try reading target as a single file first
+    let single_ok = true
+    let single_buf = std.sys.Fs.read(target) catch {
+        std.sys.IoError { .. } => {
+            single_ok = false
+            let empty: Vec<u8> = []
+            empty
+        }
+    }
+
+    if single_ok {
+        files_scanned = 1
+        if clot.core.has_secret_fast(single_buf.view_of()) {
+            let fs = clot.core.scan_secrets(single_buf.view_of())
+            for f in fs {
+                if total_findings > 0 { sb.push_str(",") }
+                if json_mode {
+                    sb.push_str("{\"path\":\"")
+                    sb.push_str(json_escape(target))
+                    sb.push_str("\",\"rule\":\"")
+                    sb.push_str(json_escape(f.rule_id))
+                    sb.push_str("\",\"line\":")
+                    sb.push_u64(f.line)
+                    sb.push_str(",\"col\":")
+                    sb.push_u64(f.col)
+                    sb.push_str(",\"snippet\":\"")
+                    sb.push_str(json_escape(f.snippet))
+                    sb.push_str("\"}")
+                } else {
+                    err_str("[${f.rule_id}] ${target}:${f.line}:${f.col} (${f.snippet})")
+                }
+                total_findings += 1
+            }
+        }
+    } else {
+        let paths: Vec<str> = []
+        walk_files_rec(target, "", mut paths)
+        for rel in paths {
+            let full = std.path.join(target, rel)
+            let buf = std.sys.Fs.read(full) catch {
+                std.sys.IoError { .. } => { continue }
+            }
+            files_scanned += 1
+            if !clot.core.has_secret_fast(buf.view_of()) {
+                continue
+            }
+            let fs = clot.core.scan_secrets(buf.view_of())
+            for f in fs {
+                if total_findings > 0 { sb.push_str(",") }
+                if json_mode {
+                    sb.push_str("{\"path\":\"")
+                    sb.push_str(json_escape(rel))
+                    sb.push_str("\",\"rule\":\"")
+                    sb.push_str(json_escape(f.rule_id))
+                    sb.push_str("\",\"line\":")
+                    sb.push_u64(f.line)
+                    sb.push_str(",\"col\":")
+                    sb.push_u64(f.col)
+                    sb.push_str(",\"snippet\":\"")
+                    sb.push_str(json_escape(f.snippet))
+                    sb.push_str("\"}")
+                } else {
+                    err_str("[${f.rule_id}] ${rel}:${f.line}:${f.col} (${f.snippet})")
+                }
+                total_findings += 1
+            }
+        }
+    }
+
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    let ok = total_findings == 0
+    if json_mode {
+        let ok_s = if ok { "true" } else { "false" }
+        let items = sb.to_str() catch { std.Malformed { .. } => "null" }
+        out_str("{\"ok\":${ok_s},\"files_scanned\":${files_scanned},\"findings_count\":${total_findings},\"elapsed_us\":${elapsed_us},\"findings\":[${items}]}\n")
+    } else if ok {
+        out_str("clot scan: clean (${files_scanned} files in ${elapsed_us} us)\n")
+    } else {
+        err_str("clot scan: found ${total_findings} secret(s) across ${files_scanned} files (${elapsed_us} us)")
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ClotFsSys } {
+    let repo_dir = flag_val(args, "--repo") ?? "."
+    let clot_bin = flag_val(args, "--bin") ?? (std.sys.Env.var("CLOT_BIN") ?? "clot")
+    let hook_path = install_git_hook(repo_dir, clot_bin) catch {
+        clot.core.GitIndexError { message } => {
+            err_str("clot install failed: ${message}")
+            return 1u8
+        }
+    }
+    let _rc = clot_fs_chmod_exec(hook_path)
+    let _sync = clot_fs_sync_dir(std.path.join(repo_dir, ".git/hooks"))
+    out_str("Installed pre-commit hook at ${hook_path}\n")
+    0u8
+}
+
+priv fn cmd_uninstall(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let repo_dir = flag_val(args, "--repo") ?? "."
+    let removed = uninstall_git_hook(repo_dir) catch {
+        clot.core.GitIndexError { message } => {
+            err_str("clot uninstall failed: ${message}")
+            return 1u8
+        }
+    }
+    if removed {
+        out_str("Removed .git/hooks/pre-commit\n")
+    } else {
+        out_str("No .git/hooks/pre-commit hook found\n")
+    }
+    0u8
+}
+
+priv fn cmd_cache(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let cache_dir = flag_val(args, "--cache-dir") ?? default_cache_dir()
+    if args.len() < 2 {
+        err_str("usage: clot cache <dir|clean> [--cache-dir DIR]")
+        return 2u8
+    }
+    let sub = args[1]
+    if sub == "dir" {
+        out_str("${cache_dir}\n")
+        return 0u8
+    }
+    if sub == "clean" {
+        let removed: u64 = 0
+        let entries = std.sys.Fs.list(cache_dir) catch {
+            std.sys.IoError { .. } => {
+                out_str("Cache directory already clean: ${cache_dir}\n")
+                return 0u8
+            }
+        }
+        for e in entries {
+            let p = std.path.join(cache_dir, e.name)
+            if e.kind is .Dir {
+                std.sys.Fs.remove_tree(p) catch {
+                    std.sys.IoError { kind, .. } => {
+                        err_str("clot cache: failed to remove ${p} (${kind})")
+                    }
+                }
+                removed += 1
+            } else {
+                std.sys.Fs.remove(p) catch {
+                    std.sys.IoError { kind, .. } => {
+                        err_str("clot cache: failed to remove ${p} (${kind})")
+                    }
+                }
+                removed += 1
+            }
+        }
+        out_str("Cleaned ${removed} item(s) from ${cache_dir}\n")
+        return 0u8
+    }
+    err_str("clot cache: unknown subcommand '${sub}'")
+    2u8
+}
+
+priv fn make_bench_dirc_v2() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(200)
+    // Header: "DIRC", version 2, 2 entries
+    b.push_str("DIRC")
+    b.push_u32_be(2u32)
+    b.push_u32_be(2u32)
+    // Entry 1: "src/app.py" (len 10 -> 62 + 10 = 72 -> +8 pad = 80? wait: 62 + 10 + 1 NUL = 73 -> pad to 80 => 7 extra NULs)
+    let e: u64 = 0
+    while e < 2 {
+        let name = if e == 0 { "src/app.py" } else { "configs/db.toml" }
+        // 10 * u32 metadata = 40 bytes
+        let m: u64 = 0
+        while m < 10 {
+            b.push_u32_be(if m == 6 { 33188u32 } else if m == 9 { 128u32 } else { 0u32 })
+            m += 1
+        }
+        // 20-byte SHA-1 OID
+        let o: u64 = 0
+        while o < 20 {
+            b.push_byte(((e * 17 + o) % 256).to_u8())
+            o += 1
+        }
+        // 2-byte flags = name.len()
+        b.push_u16_be(name.len().to_u16())
+        b.push_str(name)
+        b.push_byte(0u8)
+        let entry_len = 62 + name.len() + 1
+        let rem = entry_len % 8
+        if rem != 0 {
+            let pad = 8 - rem
+            let p: u64 = 0
+            while p < pad {
+                b.push_byte(0u8)
+                p += 1
+            }
+        }
+        e += 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cmd_bench_core(iters: u64, json_mode: bool) -> u8 needs { std.sys.Stdio } {
+    // Realistic 4 KB clean Python buffer
+    let sample = std.bytes.Bytes.with_capacity(4096)
+    while sample.len() < 4096 {
+        sample.push_str("def compute_metric(values: list[float], scale: float = 1.0) -> float:\n")
+        sample.push_str("    total = sum(v * scale for v in values)\n")
+        sample.push_str("    return total / max(len(values), 1)\n\n")
+    }
+    let sample_vec = std.bytes.Bytes.into_vec(move sample)
+    let dirc_vec = make_bench_dirc_v2()
+
+    let sink: u64 = 0
+
+    let t0 = std.perf.now_ns()
+    let i: u64 = 0
+    while i < iters {
+        if clot.core.has_secret_fast(sample_vec.view_of()) { sink += 1 }
+        i += 1
+    }
+    let dt_secret = std.perf.now_ns() - t0
+
+    let t1 = std.perf.now_ns()
+    i = 0
+    while i < iters {
+        if clot.core.clean_whitespace_fast(sample_vec.view_of()) { sink += 1 }
+        i += 1
+    }
+    let dt_ws = std.perf.now_ns() - t1
+
+    let t2 = std.perf.now_ns()
+    i = 0
+    while i < iters {
+        let entries = clot.core.parse_git_index(dirc_vec.view_of()) catch {
+            clot.core.GitIndexError { .. } => {
+                let empty: Vec<clot.core.IndexEntry> = []
+                empty
+            }
+        }
+        sink += entries.len()
+        i += 1
+    }
+    let dt_git = std.perf.now_ns() - t2
+
+    let ns_secret = dt_secret / iters
+    let ns_ws = dt_ws / iters
+    let ns_git = dt_git / iters
+
+    if json_mode {
+        out_str("{\"iters\":${iters},\"sample_bytes\":${sample_vec.len()},\"has_secret_fast_ns\":${ns_secret},\"clean_whitespace_fast_ns\":${ns_ws},\"parse_git_index_ns\":${ns_git},\"sink\":${sink}}\n")
+    } else {
+        out_str("clot bench-core (${iters} iters, ${sample_vec.len()} B sample):\n")
+        out_str("  has_secret_fast:       ${ns_secret} ns/op (0 heap allocs)\n")
+        out_str("  clean_whitespace_fast: ${ns_ws} ns/op (0 heap allocs)\n")
+        out_str("  parse_git_index:       ${ns_git} ns/op\n")
+    }
+    0u8
+}
+
+priv fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, ClotFsSys, ClotSandboxSys } {
+    if args.len() == 0 {
+        print_usage()
+        return 0u8
+    }
+    let cmd = args[0]
+    let json_mode = has_flag(args, "--json")
+
+    if cmd == "--version" || cmd == "-V" {
+        out_str("clot 0.0.1 (Blood 0.0.22)\n")
+        return 0u8
+    }
+    if cmd == "--help" || cmd == "-h" {
+        print_usage()
+        return 0u8
+    }
+    if cmd == "run" {
+        return cmd_run(args, json_mode)
+    }
+    if cmd == "scan" {
+        return cmd_scan(args, json_mode)
+    }
+    if cmd == "install" {
+        return cmd_install(args)
+    }
+    if cmd == "uninstall" {
+        return cmd_uninstall(args)
+    }
+    if cmd == "cache" {
+        return cmd_cache(args)
+    }
+    if cmd == "mcp" {
+        if args.len() >= 2 && args[1] == "serve" {
+            return run_mcp_stdio()
+        }
+        err_str("usage: clot mcp serve")
+        return 2u8
+    }
+    if cmd == "bench-core" {
+        let iters = std.num.parse_u64(flag_val(args, "--iters") ?? "50000") catch {
+            std.Malformed { .. } => {
+                err_str("clot bench-core: malformed --iters integer")
+                return 2u8
+            }
+            std.Overflow { .. } => {
+                err_str("clot bench-core: --iters integer overflow")
+                return 2u8
+            }
+        }
+        return cmd_bench_core(iters, json_mode)
+    }
+    err_str("clot: unknown command '${cmd}'")
+    print_usage()
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ClotFsSys, ClotSandboxSys } {
+        let args = std.os.args()
+        run_cmd(args)
+    }
+}

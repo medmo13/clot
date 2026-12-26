@@ -1,0 +1,97 @@
+/// Host filesystem integration for reading Git `.git/index`, `.git/HEAD`, working-tree
+/// files, and installing/uninstalling `.git/hooks/pre-commit` without spawning `git`.
+namespace clot
+
+/// Reads and parses `<repo_dir>/.git/index` via `std.sys.Fs`.
+pub fn read_staged_entries(repo_dir: str) -> Vec<clot.core.IndexEntry> needs { std.sys.Fs } fails { clot.core.GitIndexError } {
+    let git_dir = std.path.join(repo_dir, ".git")
+    let index_path = std.path.join(git_dir, "index")
+    let raw = std.sys.Fs.read(index_path) catch {
+        _ => fail clot.core.GitIndexError { message: "failed to read .git/index at ${index_path}" }
+    }
+    clot.core.parse_git_index(raw.view_of())?
+}
+
+/// Reads a working-tree file `<repo_dir>/<rel_path>` via `std.sys.Fs`.
+pub fn read_working_file(repo_dir: str, rel_path: str) -> Vec<u8> needs { std.sys.Fs } fails { clot.core.GitIndexError } {
+    let full_path = std.path.join(repo_dir, rel_path)
+    std.sys.Fs.read(full_path) catch {
+        _ => fail clot.core.GitIndexError { message: "failed to read working file at ${full_path}" }
+    }
+}
+
+/// Reads `<repo_dir>/.git/HEAD` directly without spawning `git`.
+/// Returns the branch name (e.g. `"main"`), detached commit hash, or `""` on error.
+pub fn current_branch(repo_dir: str) -> str needs { std.sys.Fs } {
+    let git_dir = std.path.join(repo_dir, ".git")
+    let head_path = std.path.join(git_dir, "HEAD")
+    let content = std.sys.Fs.read_text(head_path) catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    let branch = clot.core.parse_head_branch(content)
+    if !branch.is_empty() {
+        return branch
+    }
+    let trimmed = content.trim()
+    let ref_prefix = "ref: "
+    if trimmed.starts_with(ref_prefix) {
+        return trimmed[ref_prefix.len()..trimmed.len()].clone()
+    }
+    trimmed
+}
+
+/// Installs `<repo_dir>/.git/hooks/pre-commit` with mode `0755` invoking `clot_bin`.
+/// Returns the installed hook path.
+pub fn install_git_hook(repo_dir: str, clot_bin: str) -> str needs { std.sys.Fs } fails { clot.core.GitIndexError } {
+    let git_dir = std.path.join(repo_dir, ".git")
+    let hooks_dir = std.path.join(git_dir, "hooks")
+    std.sys.Fs.make_dir_all(hooks_dir) catch {
+        _ => fail clot.core.GitIndexError { message: "failed to create hooks directory at ${hooks_dir}" }
+    }
+    let hook_path = std.path.join(hooks_dir, "pre-commit")
+    let script = "#!/bin/sh\nexec \"${clot_bin}\" run \"$@\"\n"
+    let script_bytes = std.bytes.of_str(script)
+
+    // Remove any existing hook file first so `open_mode_os` applies mode 0755 cleanly.
+    let had_existing = std.sys.Fs.exists(hook_path) catch {
+        std.sys.IoError { .. } => fail clot.core.GitIndexError { message: "failed to check existing hook at ${hook_path}" }
+    }
+    if had_existing {
+        std.sys.Fs.remove(hook_path) catch {
+            _ => fail clot.core.GitIndexError { message: "failed to replace existing hook at ${hook_path}" }
+        }
+    }
+
+    let fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(hook_path),
+        .Truncate,
+        493u32, // 0o755
+    ) catch {
+        _ => fail clot.core.GitIndexError { message: "failed to create pre-commit hook at ${hook_path}" }
+    }
+    let wrote = try std.sys.Fs.write_all(fd, script_bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match wrote {
+        .Ok(_) => hook_path
+        .Err(_) => fail clot.core.GitIndexError { message: "failed to write pre-commit hook at ${hook_path}" }
+    }
+}
+
+/// Removes `<repo_dir>/.git/hooks/pre-commit` if present.
+/// Returns `true` if a hook was removed, `false` if none existed.
+pub fn uninstall_git_hook(repo_dir: str) -> bool needs { std.sys.Fs } fails { clot.core.GitIndexError } {
+    let git_dir = std.path.join(repo_dir, ".git")
+    let hooks_dir = std.path.join(git_dir, "hooks")
+    let hook_path = std.path.join(hooks_dir, "pre-commit")
+    let present = std.sys.Fs.exists(hook_path) catch {
+        _ => fail clot.core.GitIndexError { message: "failed to check hook existence at ${hook_path}" }
+    }
+    if !present {
+        return false
+    }
+    std.sys.Fs.remove(hook_path) catch {
+        _ => fail clot.core.GitIndexError { message: "failed to remove pre-commit hook at ${hook_path}" }
+    }
+    true
+}

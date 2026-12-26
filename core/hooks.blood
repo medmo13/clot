@@ -1,0 +1,730 @@
+/// Built-in native pre-commit hooks engine for `clot`.
+///
+/// Pure Blood (`caps: []`, zero FFI): provides 11 single-file hooks,
+/// a zero-allocation whitespace pre-check, and a repo-level case-conflict check.
+namespace clot.core;
+
+@derive(std.Eq, std.Show)
+pub struct HookIssue {
+    pub hook_id: str,
+    pub path: str,
+    pub line: u64,
+    pub message: str,
+    pub fixed: bool,
+}
+
+pub struct HookRunResult {
+    pub ok: bool,
+    pub issues: Vec<HookIssue>,
+    pub fixed_bytes: Option<Vec<u8>>,
+}
+
+/// Returns `true` if `hook_id` is handled natively by `run_builtin_hook`.
+pub fn is_builtin_hook(hook_id: str) -> bool {
+    hook_id == "trailing-whitespace"
+        || hook_id == "end-of-file-fixer"
+        || hook_id == "mixed-line-ending"
+        || hook_id == "check-merge-conflict"
+        || hook_id == "check-added-large-files"
+        || hook_id == "check-json"
+        || hook_id == "check-toml"
+        || hook_id == "check-yaml"
+        || hook_id == "detect-private-key"
+        || hook_id == "gitleaks"
+        || hook_id == "clot-secrets"
+        || hook_id == "check-executables-have-shebangs"
+}
+
+/// Zero-allocation fast check: returns `true` when `buf` has no trailing spaces
+/// or tabs before `\n`, `\r\n`, or EOF.
+@budget(max_heap_allocs: 0)
+pub fn clean_whitespace_fast(buf: [u8]) -> bool {
+    let n: u64 = buf.len
+    let line_start: u64 = 0
+    for i in 0..n {
+        if buf[i] == '\n' {
+            let end: u64 = i
+            if end > line_start && buf[end - 1] == '\r' {
+                end -= 1
+            }
+            if end > line_start && (buf[end - 1] == ' ' || buf[end - 1] == '\t') {
+                return false
+            }
+            line_start = i + 1
+        }
+    }
+    if n > line_start {
+        let end: u64 = n
+        if end > line_start && buf[end - 1] == '\r' {
+            end -= 1
+        }
+        if end > line_start && (buf[end - 1] == ' ' || buf[end - 1] == '\t') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hooks_ok_result() -> HookRunResult {
+    HookRunResult {
+        ok: true,
+        issues: [],
+        fixed_bytes: .None,
+    }
+}
+
+priv fn hooks_line_at_offset(buf: [u8], offset: u64) -> u64 {
+    let limit: u64 = if offset < buf.len { offset } else { buf.len }
+    let line: u64 = 1
+    for i in 0..limit {
+        if buf[i] == '\n' {
+            line += 1
+        }
+    }
+    line
+}
+
+priv fn hooks_slice_starts_with(buf: [u8], start: u64, end: u64, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if end - start < pb.len {
+        return false
+    }
+    for i in 0..pb.len {
+        if buf[start + i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hooks_slice_eq(buf: [u8], start: u64, end: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if end - start != nb.len {
+        return false
+    }
+    for i in 0..nb.len {
+        if buf[start + i] != nb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hooks_slice_contains(buf: [u8], start: u64, end: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len
+    if nlen == 0 {
+        return true
+    }
+    if end - start < nlen {
+        return false
+    }
+    let last: u64 = end - nlen
+    for pos in start..=last {
+        let matched: bool = for j in 0..nlen {
+            if buf[pos + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hooks_run_trailing_whitespace(path: str, buf: [u8], auto_fix: bool) -> HookRunResult {
+    if clean_whitespace_fast(buf) {
+        return hooks_ok_result()
+    }
+    let issues: Vec<HookIssue> = []
+    let out = std.bytes.Bytes.with_capacity(if auto_fix { buf.len } else { 0 })
+    let n: u64 = buf.len
+    let line_start: u64 = 0
+    let line_no: u64 = 1
+
+    for i in 0..n {
+        if buf[i] == '\n' {
+            let has_cr: bool = i > line_start && buf[i - 1] == '\r'
+            let content_end: u64 = if has_cr { i - 1 } else { i }
+            let trim_end: u64 = content_end
+            while trim_end > line_start && (buf[trim_end - 1] == ' ' || buf[trim_end - 1] == '\t') {
+                trim_end -= 1
+            }
+            if trim_end < content_end {
+                issues.push(HookIssue {
+                    hook_id: "trailing-whitespace",
+                    path: path.clone(),
+                    line: line_no,
+                    message: "trailing whitespace",
+                    fixed: auto_fix,
+                })
+            }
+            if auto_fix {
+                for j in line_start..trim_end {
+                    out.push_byte(buf[j])
+                }
+                if has_cr {
+                    out.push_byte('\r')
+                }
+                out.push_byte('\n')
+            }
+            line_start = i + 1
+            line_no += 1
+        }
+    }
+
+    if n > line_start {
+        let has_cr: bool = buf[n - 1] == '\r'
+        let content_end: u64 = if has_cr { n - 1 } else { n }
+        let trim_end: u64 = content_end
+        while trim_end > line_start && (buf[trim_end - 1] == ' ' || buf[trim_end - 1] == '\t') {
+            trim_end -= 1
+        }
+        if trim_end < content_end {
+            issues.push(HookIssue {
+                hook_id: "trailing-whitespace",
+                path: path.clone(),
+                line: line_no,
+                message: "trailing whitespace",
+                fixed: auto_fix,
+            })
+        }
+        if auto_fix {
+            for j in line_start..trim_end {
+                out.push_byte(buf[j])
+            }
+            if has_cr {
+                out.push_byte('\r')
+            }
+        }
+    }
+
+    let fixed_bytes: Option<Vec<u8>> = if auto_fix && !issues.is_empty() {
+        .Some(std.bytes.Bytes.into_vec(move out))
+    } else {
+        .None
+    }
+
+    HookRunResult {
+        ok: issues.is_empty(),
+        issues: move issues,
+        fixed_bytes: move fixed_bytes,
+    }
+}
+
+priv fn hooks_run_end_of_file_fixer(path: str, buf: [u8], auto_fix: bool) -> HookRunResult {
+    let n: u64 = buf.len
+    if n == 0 {
+        return hooks_ok_result()
+    }
+
+    if buf[n - 1] != '\n' {
+        let last_line: u64 = hooks_line_at_offset(buf, n)
+        let issues: Vec<HookIssue> = [
+            HookIssue {
+                hook_id: "end-of-file-fixer",
+                path: path.clone(),
+                line: last_line,
+                message: "missing newline at end of file",
+                fixed: auto_fix,
+            },
+        ]
+        let fixed_bytes: Option<Vec<u8>> = if auto_fix {
+            let out = std.bytes.Bytes.with_capacity(n + 1)
+            out.push_bytes(buf)
+            out.push_byte('\n')
+            .Some(std.bytes.Bytes.into_vec(move out))
+        } else {
+            .None
+        }
+        return HookRunResult {
+            ok: false,
+            issues: move issues,
+            fixed_bytes: move fixed_bytes,
+        }
+    }
+
+    // Count trailing newline characters at EOF (allowing \r\n or \n).
+    let trim_end: u64 = n
+    let nl_count: u64 = 0
+    while trim_end > 0 {
+        let c: u8 = buf[trim_end - 1]
+        if c == '\n' {
+            nl_count += 1
+            trim_end -= 1
+        } else if c == '\r' {
+            trim_end -= 1
+        } else {
+            break
+        }
+    }
+
+    if nl_count > 1 {
+        let last_line: u64 = hooks_line_at_offset(buf, n)
+        let issues: Vec<HookIssue> = [
+            HookIssue {
+                hook_id: "end-of-file-fixer",
+                path: path.clone(),
+                line: last_line,
+                message: "multiple trailing newlines at end of file",
+                fixed: auto_fix,
+            },
+        ]
+        let fixed_bytes: Option<Vec<u8>> = if auto_fix {
+            let out = std.bytes.Bytes.with_capacity(trim_end + 1)
+            for j in 0..trim_end {
+                out.push_byte(buf[j])
+            }
+            if trim_end > 0 {
+                out.push_byte('\n')
+            }
+            .Some(std.bytes.Bytes.into_vec(move out))
+        } else {
+            .None
+        }
+        return HookRunResult {
+            ok: false,
+            issues: move issues,
+            fixed_bytes: move fixed_bytes,
+        }
+    }
+
+    hooks_ok_result()
+}
+
+priv fn hooks_run_mixed_line_ending(path: str, buf: [u8], auto_fix: bool) -> HookRunResult {
+    let n: u64 = buf.len
+    let crlf_count: u64 = 0
+    let lf_count: u64 = 0
+    let cr_count: u64 = 0
+    let first_crlf_line: u64 = 0
+    let first_lf_line: u64 = 0
+    let first_cr_line: u64 = 0
+    let line_no: u64 = 1
+
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = buf[i]
+        if c == '\r' {
+            if i + 1 < n && buf[i + 1] == '\n' {
+                if crlf_count == 0 {
+                    first_crlf_line = line_no
+                }
+                crlf_count += 1
+                line_no += 1
+                i += 2
+            } else {
+                if cr_count == 0 {
+                    first_cr_line = line_no
+                }
+                cr_count += 1
+                line_no += 1
+                i += 1
+            }
+        } else if c == '\n' {
+            if lf_count == 0 {
+                first_lf_line = line_no
+            }
+            lf_count += 1
+            line_no += 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let styles: u64 = (if crlf_count > 0 { 1u64 } else { 0u64 })
+        + (if lf_count > 0 { 1u64 } else { 0u64 })
+        + (if cr_count > 0 { 1u64 } else { 0u64 })
+
+    if styles <= 1 {
+        return hooks_ok_result()
+    }
+
+    let conflict_line: u64 = first_crlf_line
+    if first_lf_line > conflict_line {
+        conflict_line = first_lf_line
+    }
+    if first_cr_line > conflict_line {
+        conflict_line = first_cr_line
+    }
+
+    let issues: Vec<HookIssue> = [
+        HookIssue {
+            hook_id: "mixed-line-ending",
+            path: path.clone(),
+            line: conflict_line,
+            message: "mixed line endings (CRLF=${crlf_count}, LF=${lf_count}, CR=${cr_count})",
+            fixed: auto_fix,
+        },
+    ]
+
+    let fixed_bytes: Option<Vec<u8>> = if auto_fix {
+        let out = std.bytes.Bytes.with_capacity(n)
+        let j: u64 = 0
+        while j < n {
+            if buf[j] == '\r' {
+                if j + 1 < n && buf[j + 1] == '\n' {
+                    out.push_byte('\n')
+                    j += 2
+                } else {
+                    out.push_byte('\n')
+                    j += 1
+                }
+            } else {
+                out.push_byte(buf[j])
+                j += 1
+            }
+        }
+        .Some(std.bytes.Bytes.into_vec(move out))
+    } else {
+        .None
+    }
+
+    HookRunResult {
+        ok: false,
+        issues: move issues,
+        fixed_bytes: move fixed_bytes,
+    }
+}
+
+priv fn hooks_is_conflict_line(buf: [u8], start: u64, end: u64) -> bool {
+    hooks_slice_starts_with(buf, start, end, "<<<<<<< ")
+        || hooks_slice_eq(buf, start, end, "<<<<<<<")
+        || hooks_slice_eq(buf, start, end, "=======")
+        || hooks_slice_starts_with(buf, start, end, ">>>>>>> ")
+        || hooks_slice_eq(buf, start, end, ">>>>>>>")
+        || hooks_slice_starts_with(buf, start, end, "||||||| ")
+}
+
+priv fn hooks_run_check_merge_conflict(path: str, buf: [u8]) -> HookRunResult {
+    let issues: Vec<HookIssue> = []
+    let n: u64 = buf.len
+    let line_start: u64 = 0
+    let line_no: u64 = 1
+
+    for i in 0..n {
+        if buf[i] == '\n' {
+            let end: u64 = if i > line_start && buf[i - 1] == '\r' { i - 1 } else { i }
+            if hooks_is_conflict_line(buf, line_start, end) {
+                issues.push(HookIssue {
+                    hook_id: "check-merge-conflict",
+                    path: path.clone(),
+                    line: line_no,
+                    message: "merge conflict marker found",
+                    fixed: false,
+                })
+            }
+            line_start = i + 1
+            line_no += 1
+        }
+    }
+
+    if n > line_start {
+        let end: u64 = if buf[n - 1] == '\r' { n - 1 } else { n }
+        if hooks_is_conflict_line(buf, line_start, end) {
+            issues.push(HookIssue {
+                hook_id: "check-merge-conflict",
+                path: path.clone(),
+                line: line_no,
+                message: "merge conflict marker found",
+                fixed: false,
+            })
+        }
+    }
+
+    HookRunResult {
+        ok: issues.is_empty(),
+        issues: move issues,
+        fixed_bytes: .None,
+    }
+}
+
+priv fn hooks_run_check_added_large_files(path: str, buf: [u8], max_kb: u64) -> HookRunResult {
+    let limit_kb: u64 = if max_kb == 0 { 500 } else { max_kb }
+    let limit_bytes: u64 = limit_kb * 1024
+    if buf.len <= limit_bytes {
+        return hooks_ok_result()
+    }
+    let issues: Vec<HookIssue> = [
+        HookIssue {
+            hook_id: "check-added-large-files",
+            path: path.clone(),
+            line: 0,
+            message: "file size ${buf.len} bytes exceeds limit of ${limit_kb} KB",
+            fixed: false,
+        },
+    ]
+    HookRunResult {
+        ok: false,
+        issues: move issues,
+        fixed_bytes: .None,
+    }
+}
+
+priv fn hooks_run_check_json(path: str, buf: [u8]) -> HookRunResult {
+    try {
+        let _ = std.json.Doc.parse_bytes(buf)?;
+        hooks_ok_result()
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            let line: u64 = hooks_line_at_offset(buf, at)
+            let issues: Vec<HookIssue> = [
+                HookIssue {
+                    hook_id: "check-json",
+                    path: path.clone(),
+                    line: line,
+                    message: "invalid JSON: expected ${expected}",
+                    fixed: false,
+                },
+            ]
+            HookRunResult {
+                ok: false,
+                issues: move issues,
+                fixed_bytes: .None,
+            }
+        }
+    }
+}
+
+priv fn hooks_run_check_toml(path: str, buf: [u8]) -> HookRunResult {
+    try {
+        toml.check_bytes(buf)?;
+        hooks_ok_result()
+    } catch {
+        toml.Error { line, msg, .. } => {
+            let issues: Vec<HookIssue> = [
+                HookIssue {
+                    hook_id: "check-toml",
+                    path: path.clone(),
+                    line: line,
+                    message: "invalid TOML: ${msg}",
+                    fixed: false,
+                },
+            ]
+            HookRunResult {
+                ok: false,
+                issues: move issues,
+                fixed_bytes: .None,
+            }
+        }
+    }
+}
+
+priv fn hooks_run_check_yaml(path: str, buf: [u8]) -> HookRunResult {
+    try {
+        let _ = yaml.parse_all_bytes(buf)?;
+        hooks_ok_result()
+    } catch {
+        yaml.Error { line, msg, .. } => {
+            let issues: Vec<HookIssue> = [
+                HookIssue {
+                    hook_id: "check-yaml",
+                    path: path.clone(),
+                    line: line,
+                    message: "invalid YAML: ${msg}",
+                    fixed: false,
+                },
+            ]
+            HookRunResult {
+                ok: false,
+                issues: move issues,
+                fixed_bytes: .None,
+            }
+        }
+    }
+}
+
+priv fn hooks_run_detect_private_key(path: str, buf: [u8]) -> HookRunResult {
+    let issues: Vec<HookIssue> = []
+    let seen_lines: Set<u64> = Set.new()
+
+    let findings = scan_secrets(buf)
+    for f in findings {
+        if f.rule_id == "private-key-pem" {
+            let _ = seen_lines.insert(f.line)
+            issues.push(HookIssue {
+                hook_id: "detect-private-key",
+                path: path.clone(),
+                line: f.line,
+                message: "private key detected: ${f.snippet}",
+                fixed: false,
+            })
+        }
+    }
+
+    // Fallback direct PEM header scan for any BEGIN ... PRIVATE KEY marker not covered above.
+    let n: u64 = buf.len
+    let line_start: u64 = 0
+    let line_no: u64 = 1
+    for i in 0..n {
+        if buf[i] == '\n' {
+            let end: u64 = if i > line_start && buf[i - 1] == '\r' { i - 1 } else { i }
+            if !seen_lines.contains(line_no)
+                && hooks_slice_contains(buf, line_start, end, "-----BEGIN ")
+                && hooks_slice_contains(buf, line_start, end, "PRIVATE KEY-----")
+            {
+                let _ = seen_lines.insert(line_no)
+                issues.push(HookIssue {
+                    hook_id: "detect-private-key",
+                    path: path.clone(),
+                    line: line_no,
+                    message: "private key PEM header detected",
+                    fixed: false,
+                })
+            }
+            line_start = i + 1
+            line_no += 1
+        }
+    }
+    if n > line_start {
+        let end: u64 = if buf[n - 1] == '\r' { n - 1 } else { n }
+        if !seen_lines.contains(line_no)
+            && hooks_slice_contains(buf, line_start, end, "-----BEGIN ")
+            && hooks_slice_contains(buf, line_start, end, "PRIVATE KEY-----")
+        {
+            issues.push(HookIssue {
+                hook_id: "detect-private-key",
+                path: path.clone(),
+                line: line_no,
+                message: "private key PEM header detected",
+                fixed: false,
+            })
+        }
+    }
+
+    HookRunResult {
+        ok: issues.is_empty(),
+        issues: move issues,
+        fixed_bytes: .None,
+    }
+}
+
+priv fn hooks_run_secrets_hook(hook_id: str, path: str, buf: [u8]) -> HookRunResult {
+    let findings = scan_secrets(buf)
+    if findings.is_empty() {
+        return hooks_ok_result()
+    }
+    let issues: Vec<HookIssue> = []
+    for f in findings {
+        issues.push(HookIssue {
+            hook_id: hook_id.clone(),
+            path: path.clone(),
+            line: f.line,
+            message: "${f.rule_id} (col ${f.col}): ${f.snippet}",
+            fixed: false,
+        })
+    }
+    HookRunResult {
+        ok: false,
+        issues: move issues,
+        fixed_bytes: .None,
+    }
+}
+
+priv fn hooks_run_check_executables_have_shebangs(path: str, buf: [u8]) -> HookRunResult {
+    if buf.len == 0 {
+        return hooks_ok_result()
+    }
+    if buf.len >= 2 && buf[0] == '#' && buf[1] == '!' {
+        return hooks_ok_result()
+    }
+    let issues: Vec<HookIssue> = [
+        HookIssue {
+            hook_id: "check-executables-have-shebangs",
+            path: path.clone(),
+            line: 1,
+            message: "executable file does not start with a shebang (#!)",
+            fixed: false,
+        },
+    ]
+    HookRunResult {
+        ok: false,
+        issues: move issues,
+        fixed_bytes: .None,
+    }
+}
+
+/// Executes one of the 11 built-in native hooks on `buf`.
+pub fn run_builtin_hook(
+    hook_id: str,
+    path: str,
+    buf: [u8],
+    auto_fix: bool,
+    max_kb: u64,
+) -> HookRunResult {
+    if hook_id == "trailing-whitespace" {
+        return hooks_run_trailing_whitespace(path, buf, auto_fix)
+    }
+    if hook_id == "end-of-file-fixer" {
+        return hooks_run_end_of_file_fixer(path, buf, auto_fix)
+    }
+    if hook_id == "mixed-line-ending" {
+        return hooks_run_mixed_line_ending(path, buf, auto_fix)
+    }
+    if hook_id == "check-merge-conflict" {
+        return hooks_run_check_merge_conflict(path, buf)
+    }
+    if hook_id == "check-added-large-files" {
+        return hooks_run_check_added_large_files(path, buf, max_kb)
+    }
+    if hook_id == "check-json" {
+        return hooks_run_check_json(path, buf)
+    }
+    if hook_id == "check-toml" {
+        return hooks_run_check_toml(path, buf)
+    }
+    if hook_id == "check-yaml" {
+        return hooks_run_check_yaml(path, buf)
+    }
+    if hook_id == "detect-private-key" {
+        return hooks_run_detect_private_key(path, buf)
+    }
+    if hook_id == "gitleaks" || hook_id == "clot-secrets" {
+        return hooks_run_secrets_hook(hook_id, path, buf)
+    }
+    if hook_id == "check-executables-have-shebangs" {
+        return hooks_run_check_executables_have_shebangs(path, buf)
+    }
+    hooks_ok_result()
+}
+
+priv fn hooks_ascii_lower(s: str) -> str {
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len)
+    for i in 0..sb.len {
+        let c: u8 = sb[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Repo-level check for paths that collide on case-insensitive filesystems.
+pub fn check_case_conflicts(paths: Vec<str>) -> Vec<HookIssue> {
+    let seen: Map<str, str> = Map.new()
+    let issues: Vec<HookIssue> = []
+    for p in paths {
+        let key: str = hooks_ascii_lower(p)
+        if seen.lookup(key) is .Some(prev) {
+            if prev != p {
+                issues.push(HookIssue {
+                    hook_id: "check-case-conflict",
+                    path: p.clone(),
+                    line: 0,
+                    message: "case-insensitive filename conflict with ${prev}",
+                    fixed: false,
+                })
+            }
+        } else {
+            seen.insert(move key, p.clone())
+        }
+    }
+    issues
+}

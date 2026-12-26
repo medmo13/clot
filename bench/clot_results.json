@@ -1,0 +1,66 @@
+{
+  "version": "clot 0.0.1 (Blood 0.0.22)",
+  "staged_files": 101,
+  "binary_bytes": 1674552,
+  "binary_kib": 1635.3,
+  "ldd": [
+    "linux-vdso.so.1 (0x000075670ff19000)",
+    "\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x000075670fc00000)",
+    "\t/lib64/ld-linux-x86-64.so.2 (0x000075670ff1b000)"
+  ],
+  "clot_run_cold_ms": {
+    "median_ms": 6.086,
+    "min_ms": 5.006,
+    "max_ms": 9.298,
+    "p95_ms": 8.826,
+    "iters": 15,
+    "last_stdout": "clot: passed (101 files, 0 cached, 3062 us)"
+  },
+  "clot_run_warm_cas_ms": {
+    "median_ms": 1.312,
+    "min_ms": 0.934,
+    "max_ms": 1.858,
+    "p95_ms": 1.846,
+    "iters": 20,
+    "last_stdout": "clot: passed (101 files, 101 cached, 166 us)"
+  },
+  "clot_scan_ms": {
+    "median_ms": 1.359,
+    "min_ms": 0.974,
+    "max_ms": 1.636,
+    "p95_ms": 1.522,
+    "iters": 15,
+    "last_stdout": "clot scan: clean (101 files in 458 us)"
+  },
+  "python_hooks_baseline_ms": {
+    "median_ms": 48.912,
+    "min_ms": 32.568,
+    "max_ms": 56.507,
+    "p95_ms": 52.291,
+    "iters": 15,
+    "last_stdout": ""
+  },
+  "pre_commit_version_ms": null,
+  "speedup_cold_vs_python": 8.04,
+  "speedup_warm_vs_python": 37.28,
+  "bench_core": {
+    "iters": 50000,
+    "sample_bytes": 4131,
+    "has_secret_fast_ns": 6915,
+    "clean_whitespace_fast_ns": 2204,
+    "parse_git_index_ns": 152,
+    "sink": 150000
+  },
+  "secret_check": {
+    "leak_exit_code": 1,
+    "leak_detected": true,
+    "leak_output": "{\"ok\":false,\"files_scanned\":1,\"findings_count\":2,\"elapsed_us\":53,\"findings\":[{\"path\":\"/tmp/clot_secret_test__kw56cp2/leak.py\",\"rule\":\"aws-access-key-id\",\"line\":1,\"col\":12,\"snippet\":\"AKIAIO...MPLE\"},{\"path\":\"/tmp/clot_secret_test__kw56cp2/leak.py\",\"rule\":\"github-pat\",\"line\":2,\"col\":13,\"snippet\":\"ghp_A1...Q7R8\"}]}",
+    "allow_exit_code": 0,
+    "allow_passed": true
+  },
+  "sandbox_check": {
+    "sandbox_blocked_write": true,
+    "exit_code": 1,
+    "stderr": ".pre-commit-config.yaml: 1: cannot create /home/mohammed/.clot_landlock_probe_must_not_exist: Permission denied\n[evil-hook] /tmp/clot_sandbox_test_wxps3r_4:0: external hook exited with code 2\nclot: failed (1 issues in 1728 us)"
+  }
+}

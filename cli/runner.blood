@@ -1,0 +1,263 @@
+/// Native zero-dependency JSON-RPC 2.0 / MCP stdio server for `clot`.
+/// Exposes `clot_scan` and `clot_check` tools for coding agents over stdin/stdout.
+namespace clot
+
+priv fn mcp_write_line(line: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    buf.push_str(line)
+    buf.push_byte(10u8)
+    std.sys.Stdio.write_out(buf.view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("clot mcp: stdout write failed")
+        }
+    }
+}
+
+priv fn mcp_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn mcp_extract_id_raw(line: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let id_cur = cur.field("id") catch {
+        std.json.Bad { .. } => return .None
+    }
+    let n_res: Option<u64> = try id_cur.as_u64()
+    if n_res is .Some(n) {
+        return .Some("${n}")
+    }
+    let s_res: Option<str> = try id_cur.as_str()
+    if s_res is .Some(s) {
+        return .Some("\"${mcp_json_escape(s)}\"")
+    }
+    .None
+}
+
+priv fn mcp_extract_str_field(line: str, key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let f = cur.field(key) catch {
+        std.json.Bad { .. } => return .None
+    }
+    try f.as_str()
+}
+
+priv fn mcp_extract_tool_call(line: str) -> (str, str, str) {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let params = cur.field("params") catch {
+        std.json.Bad { .. } => return ("", "", "")
+    }
+    let name_o: Option<str> = try params.str_or("name", "")
+    let name = name_o ?? ""
+    let args = params.field("arguments") catch {
+        std.json.Bad { .. } => return (name, "", "")
+    }
+    let path_o: Option<str> = try args.str_or("path", "")
+    let hook_o: Option<str> = try args.str_or("hook", "")
+    (name, path_o ?? "", hook_o ?? "")
+}
+
+priv fn mcp_collect_files(path: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 16u64 { return }
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => {
+            let ok = std.sys.Fs.exists(path) catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                out.push(path.clone())
+            }
+            return
+        }
+    }
+    for e in entries {
+        if e.name == ".git" || e.name == ".clot" || e.name == "node_modules" || e.name == "target" {
+            continue
+        }
+        let child = std.path.join(path, e.name)
+        if e.kind is .Dir {
+            mcp_collect_files(child, mut out, depth + 1u64)
+        } else {
+            out.push(move child)
+        }
+    }
+}
+
+priv fn mcp_tool_scan(path: str) -> (bool, str) needs { std.sys.Fs } {
+    let ok = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        return (true, "path not found: ${path}")
+    }
+    let files: Vec<str> = []
+    mcp_collect_files(path, mut files, 0u64)
+    let out = std.bytes.Bytes.new()
+    let total_findings: u64 = 0u64
+    let scanned_files: u64 = 0u64
+    for f in files {
+        let data = std.sys.Fs.read(f) catch {
+            std.sys.IoError { .. } => continue
+        }
+        scanned_files += 1u64
+        let findings = clot.core.scan_secrets(data.view_of())
+        for item in findings {
+            total_findings += 1u64
+            out.push_str("${f}:${item.line}:${item.col} [${item.rule_id}] ${item.snippet}\n")
+        }
+    }
+    if total_findings == 0u64 {
+        return (false, "clean: 0 secrets found across ${scanned_files} file(s)")
+    }
+    let body = out.to_str() catch {
+        std.Malformed { .. } => "findings detected"
+    }
+    (false, "found ${total_findings} secret(s) across ${scanned_files} file(s):\n${body}")
+}
+
+priv fn mcp_tool_check(path: str, hook_opt: str) -> (bool, str) needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return (true, "cannot read file: ${path}")
+    }
+    let hooks: Vec<str> = if !hook_opt.is_empty() {
+        [hook_opt.clone()]
+    } else {
+        [
+            "trailing-whitespace",
+            "end-of-file-fixer",
+            "mixed-line-ending",
+            "check-merge-conflict",
+            "check-added-large-files",
+            "check-json",
+            "check-toml",
+            "check-yaml",
+            "detect-private-key",
+            "gitleaks",
+        ]
+    }
+    let out = std.bytes.Bytes.new()
+    let total_issues: u64 = 0u64
+    for h in hooks {
+        if !clot.core.is_builtin_hook(h) {
+            return (true, "unknown built-in hook: ${h}")
+        }
+        let res = clot.core.run_builtin_hook(h, path, data.view_of(), false, 500u64)
+        for iss in res.issues {
+            total_issues += 1u64
+            out.push_str("${iss.path}:${iss.line} [${iss.hook_id}] ${iss.message}\n")
+        }
+    }
+    if total_issues == 0u64 {
+        return (false, "ok: ${path} passed ${hooks.len()} built-in hook(s)")
+    }
+    let body = out.to_str() catch {
+        std.Malformed { .. } => "issues detected"
+    }
+    (false, "failed: ${total_issues} issue(s) in ${path}:\n${body}")
+}
+
+priv fn mcp_handle_line(line: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return }
+    let id_opt = mcp_extract_id_raw(trimmed)
+    let method = mcp_extract_str_field(trimmed, "method") ?? ""
+
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return
+    }
+    let .Some(id_raw) = id_opt else { return }
+
+    if method == "initialize" {
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"clot\",\"version\":\"0.0.1\"}}}")
+        return
+    }
+    if method == "ping" {
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{}}")
+        return
+    }
+    if method == "tools/list" {
+        let tools_json = "[{\"name\":\"clot_scan\",\"description\":\"Scan a file or directory for hardcoded secrets and private keys.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path to scan\"}},\"required\":[\"path\"]}},{\"name\":\"clot_check\",\"description\":\"Run built-in clot pre-commit hooks on a file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path to check\"},\"hook\":{\"type\":\"string\",\"description\":\"Optional single built-in hook ID\"}},\"required\":[\"path\"]}}]"
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"tools\":${tools_json}}}")
+        return
+    }
+    if method == "tools/call" {
+        let (tool_name, raw_path, hook_opt) = mcp_extract_tool_call(trimmed)
+        let target_path = if raw_path.is_empty() {
+            std.sys.Env.var("CLOT_MCP_ROOT") ?? "."
+        } else {
+            raw_path
+        }
+        let (is_err, text) = if tool_name == "clot_scan" {
+            mcp_tool_scan(target_path)
+        } else if tool_name == "clot_check" {
+            mcp_tool_check(target_path, hook_opt)
+        } else {
+            (true, "unknown tool: ${tool_name}")
+        }
+        let err_flag = if is_err { "true" } else { "false" }
+        let esc = mcp_json_escape(text)
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${esc}\"}],\"isError\":${err_flag}}}")
+        return
+    }
+    let esc_m = mcp_json_escape(method)
+    mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32601,\"message\":\"method not found: ${esc_m}\"}}")
+}
+
+/// Runs the native JSON-RPC 2.0 / MCP stdio server until EOF on stdin.
+pub fn run_mcp_stdio() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if n == 0u64 {
+            break
+        }
+        let view = chunk.view_of()
+        let i: u64 = 0u64
+        while i < n {
+            let b = view[i]
+            if b == 10u8 {
+                let line_o: Option<str> = try pending.to_str()
+                pending.clear()
+                if line_o is .Some(line) {
+                    mcp_handle_line(line)
+                }
+            } else if b != 13u8 {
+                pending.push_byte(b)
+            }
+            i += 1u64
+        }
+    }
+    if !pending.is_empty() {
+        let line_o: Option<str> = try pending.to_str()
+        if line_o is .Some(line) {
+            mcp_handle_line(line)
+        }
+    }
+    0u8
+}

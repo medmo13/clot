@@ -1,0 +1,1057 @@
+/// Pure-Blood drop-in `.pre-commit-config.yaml` and `.gitleaks.toml` parser & hook planner.
+/// Pure Blood (`caps: []`, zero FFI, zero `unsafe`).
+namespace clot.core
+
+@derive(Eq, Show)
+pub struct HookSpec {
+    pub id: str
+    pub repo: str
+    pub rev: str
+    pub entry: str
+    pub language: str
+    pub files_pat: str
+    pub exclude_pat: str
+    pub max_kb: u64
+    pub is_builtin: bool
+}
+
+@derive(Eq, Show)
+pub struct ClotConfig {
+    pub hooks: Vec<HookSpec>
+    pub allowlist_paths: Vec<str>
+    pub protected_branches: Vec<str>
+    pub config_blake3_hex: str
+}
+
+/// Returns `true` when `id` corresponds to a hook implemented natively in `clot`.
+pub fn is_builtin_hook_id(id: str) -> bool {
+    id == "trailing-whitespace"
+        || id == "end-of-file-fixer"
+        || id == "mixed-line-ending"
+        || id == "check-merge-conflict"
+        || id == "check-added-large-files"
+        || id == "check-json"
+        || id == "check-toml"
+        || id == "check-yaml"
+        || id == "detect-private-key"
+        || id == "gitleaks"
+        || id == "clot-secrets"
+        || id == "check-case-conflict"
+        || id == "no-commit-to-branch"
+}
+
+priv fn cfg_make_builtin_hook(id: str, files_pat: str, max_kb: u64) -> HookSpec {
+    HookSpec {
+        id: id.clone(),
+        repo: "builtin",
+        rev: "builtin",
+        entry: id.clone(),
+        language: "builtin",
+        files_pat: files_pat.clone(),
+        exclude_pat: "",
+        max_kb: max_kb,
+        is_builtin: true,
+    }
+}
+
+/// Returns sensible zero-config defaults covering secret scanning, hygiene, and syntax checks.
+pub fn default_config() -> ClotConfig {
+    let hooks: Vec<HookSpec> = []
+    hooks.push(cfg_make_builtin_hook("gitleaks", "", 0))
+    hooks.push(cfg_make_builtin_hook("trailing-whitespace", "", 0))
+    hooks.push(cfg_make_builtin_hook("end-of-file-fixer", "", 0))
+    hooks.push(cfg_make_builtin_hook("check-merge-conflict", "", 0))
+    hooks.push(cfg_make_builtin_hook("check-added-large-files", "", 500))
+    hooks.push(cfg_make_builtin_hook("check-json", r"\.json$", 0))
+    hooks.push(cfg_make_builtin_hook("check-toml", r"\.toml$", 0))
+    hooks.push(cfg_make_builtin_hook("check-yaml", r"\.ya?ml$", 0))
+    hooks.push(cfg_make_builtin_hook("detect-private-key", "", 0))
+
+    let protected: Vec<str> = []
+    protected.push("main")
+    protected.push("master")
+
+    let hash_hex = std.enc.hex_32(std.hash.blake3("clot:default_config:v1"))
+    ClotConfig {
+        hooks: hooks,
+        allowlist_paths: [],
+        protected_branches: protected,
+        config_blake3_hex: hash_hex,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// YAML lexing / value helpers
+// ---------------------------------------------------------------------------
+
+priv fn cfg_bytes_to_str(raw: [u8], start: u64, end: u64) -> str {
+    if start >= end || end > raw.len {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        out.push_byte(raw[i])
+        i += 1
+    }
+    (try out.to_str()).unwrap_or("")
+}
+
+priv fn cfg_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn cfg_count_indent(raw: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < raw.len && raw[i] == ' ' {
+        i += 1
+    }
+    i
+}
+
+/// Strips an unquoted `# ...` comment and trims surrounding ASCII whitespace.
+priv fn cfg_strip_yaml_comment(line: str) -> str {
+    let raw: [u8] = line
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let end = raw.len
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                if i + 1 < raw.len && raw[i + 1] == '\'' {
+                    i += 1
+                } else {
+                    in_single = false
+                }
+            }
+        } else {
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == '#' {
+                if i == 0 || cfg_is_ws(raw[i - 1]) {
+                    end = i
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    let start: u64 = 0
+    while start < end && cfg_is_ws(raw[start]) {
+        start += 1
+    }
+    while end > start && cfg_is_ws(raw[end - 1]) {
+        end -= 1
+    }
+    cfg_bytes_to_str(raw, start, end)
+}
+
+/// Unquotes a single-quoted or double-quoted YAML scalar value.
+priv fn cfg_unquote_yaml_scalar(val: str) -> str {
+    let trimmed = val.trim()
+    let raw: [u8] = trimmed
+    if raw.len < 2 {
+        return trimmed
+    }
+    if raw[0] == '\'' && raw[raw.len - 1] == '\'' {
+        let out = std.bytes.Bytes.with_capacity(raw.len - 2)
+        let i: u64 = 1
+        while i + 1 < raw.len {
+            if raw[i] == '\'' && i + 2 < raw.len && raw[i + 1] == '\'' {
+                out.push_byte('\'')
+                i += 2
+            } else {
+                out.push_byte(raw[i])
+                i += 1
+            }
+        }
+        return (try out.to_str()).unwrap_or("")
+    }
+    if raw[0] == '"' && raw[raw.len - 1] == '"' {
+        let out = std.bytes.Bytes.with_capacity(raw.len - 2)
+        let i: u64 = 1
+        while i + 1 < raw.len {
+            let b = raw[i]
+            if b == '\\' && i + 2 < raw.len {
+                let next = raw[i + 1]
+                if next == 'n' {
+                    out.push_byte('\n')
+                } else if next == 't' {
+                    out.push_byte('\t')
+                } else if next == 'r' {
+                    out.push_byte('\r')
+                } else if next == '"' {
+                    out.push_byte('"')
+                } else if next == '\\' {
+                    out.push_byte('\\')
+                } else {
+                    out.push_byte('\\')
+                    out.push_byte(next)
+                }
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return (try out.to_str()).unwrap_or("")
+    }
+    trimmed
+}
+
+/// Splits `key: value` at the first unquoted `:`. Returns `(key, value)` or `("", "")`.
+priv fn cfg_split_key_value(s: str) -> (str, str) {
+    let raw: [u8] = s
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if in_double {
+            if b == '\\' && i + 1 < raw.len {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else {
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == ':' {
+                if i + 1 == raw.len || cfg_is_ws(raw[i + 1]) {
+                    let key = cfg_bytes_to_str(raw, 0, i).trim()
+                    let val = cfg_bytes_to_str(raw, i + 1, raw.len).trim()
+                    return (key, val)
+                }
+            }
+        }
+        i += 1
+    }
+    ("", "")
+}
+
+/// Parses an inline YAML flow sequence such as `[--maxkb=500, "--branch", main]`.
+priv fn cfg_parse_inline_list(val: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let trimmed = val.trim()
+    let raw: [u8] = trimmed
+    if raw.len < 2 || raw[0] != '[' || raw[raw.len - 1] != ']' {
+        return items
+    }
+    let in_single = false
+    let in_double = false
+    let start: u64 = 1
+    let end_lim = raw.len - 1
+    let i: u64 = 1
+    while i <= end_lim {
+        let at_end = i == end_lim
+        let is_comma = !at_end && !in_single && !in_double && raw[i] == ','
+        if !at_end {
+            let b = raw[i]
+            if in_double {
+                if b == '\\' && i + 1 < end_lim {
+                    i += 2
+                    continue
+                }
+                if b == '"' {
+                    in_double = false
+                }
+            } else if in_single {
+                if b == '\'' {
+                    in_single = false
+                }
+            } else {
+                if b == '"' {
+                    in_double = true
+                } else if b == '\'' {
+                    in_single = true
+                }
+            }
+        }
+        if at_end || is_comma {
+            let tok = cfg_unquote_yaml_scalar(cfg_bytes_to_str(raw, start, i))
+            if !tok.is_empty() {
+                items.push(tok)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    items
+}
+
+priv fn cfg_push_unique_str(mut xs: Vec<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == val {
+            return
+        }
+        i += 1
+    }
+    xs.push(val.clone())
+}
+
+priv fn cfg_parse_u64_digits(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    let raw: [u8] = trimmed
+    if raw.len == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+priv fn cfg_apply_hook_args(
+    args: Vec<str>,
+    mut max_kb: u64,
+    mut protected_branches: Vec<str>,
+) -> u64 {
+    let out_max_kb = max_kb
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--maxkb=") {
+            let raw: [u8] = a
+            let num_s = cfg_bytes_to_str(raw, 8, raw.len)
+            if cfg_parse_u64_digits(num_s) is .Some(v) {
+                out_max_kb = v
+            }
+        } else if a == "--maxkb" && i + 1 < args.len() {
+            if cfg_parse_u64_digits(args[i + 1]) is .Some(v) {
+                out_max_kb = v
+            }
+            i += 1
+        } else if a.starts_with("--branch=") {
+            let raw: [u8] = a
+            let br = cfg_unquote_yaml_scalar(cfg_bytes_to_str(raw, 9, raw.len))
+            cfg_push_unique_str(mut protected_branches, br)
+        } else if (a == "--branch" || a == "-b") && i + 1 < args.len() {
+            let br = cfg_unquote_yaml_scalar(args[i + 1])
+            cfg_push_unique_str(mut protected_branches, br)
+            i += 1
+        }
+        i += 1
+    }
+    out_max_kb
+}
+
+/// Line-oriented pure-Blood parser for real-world `.pre-commit-config.yaml`.
+/// Computes `config_blake3_hex` via `std.hash.blake3`.
+pub fn parse_precommit_yaml(yaml_text: str) -> ClotConfig {
+    let hooks: Vec<HookSpec> = []
+    let allowlist_paths: Vec<str> = []
+    let protected_branches: Vec<str> = []
+
+    let cur_repo: str = ""
+    let cur_rev: str = ""
+
+    let has_hook = false
+    let h_id: str = ""
+    let h_entry: str = ""
+    let h_language: str = ""
+    let h_files: str = ""
+    let h_exclude: str = ""
+    let h_max_kb: u64 = 0
+    let h_args: Vec<str> = []
+
+    let in_args_block = false
+    let args_indent: u64 = 0
+    let in_hooks = false
+
+    let lines = yaml_text.lines()
+    let li: u64 = 0
+    while li < lines.len() {
+        let raw_line = lines[li]
+        let raw_bytes: [u8] = raw_line
+        let indent = cfg_count_indent(raw_bytes)
+        let clean = cfg_strip_yaml_comment(raw_line)
+        if clean.is_empty() {
+            li += 1
+            continue
+        }
+
+        // Check if we left a block `args:` sequence.
+        if in_args_block {
+            if clean.starts_with("- ") && indent >= args_indent {
+                let cbytes: [u8] = clean
+                let item = cfg_unquote_yaml_scalar(cfg_bytes_to_str(cbytes, 2, cbytes.len))
+                if !item.is_empty() {
+                    h_args.push(item)
+                }
+                li += 1
+                continue
+            } else if clean == "-" && indent >= args_indent {
+                li += 1
+                continue
+            } else {
+                in_args_block = false
+            }
+        }
+
+        // Top-level keys (indent == 0)
+        if indent == 0 && !clean.starts_with("- ") {
+            let (k, v) = cfg_split_key_value(clean)
+            if k == "exclude" && !v.is_empty() {
+                cfg_push_unique_str(mut allowlist_paths, cfg_unquote_yaml_scalar(v))
+            } else if k == "repos" {
+                in_hooks = false
+            }
+            li += 1
+            continue
+        }
+
+        // Strip leading "- " for list items while remembering it started a new item.
+        let is_list_item = false
+        let body = clean.clone()
+        if clean.starts_with("- ") {
+            is_list_item = true
+            let cbytes: [u8] = clean
+            body = cfg_bytes_to_str(cbytes, 2, cbytes.len).trim()
+        }
+
+        let (key, val) = cfg_split_key_value(body)
+
+        if key == "repo" && is_list_item {
+            // Flush previous hook if open.
+            if has_hook && !h_id.is_empty() {
+                let eff_max_kb = cfg_apply_hook_args(h_args, mut h_max_kb, mut protected_branches)
+                if h_id == "check-added-large-files" && eff_max_kb == 0 {
+                    eff_max_kb = 500
+                }
+                hooks.push(HookSpec {
+                    id: h_id.clone(),
+                    repo: cur_repo.clone(),
+                    rev: cur_rev.clone(),
+                    entry: h_entry.clone(),
+                    language: h_language.clone(),
+                    files_pat: h_files.clone(),
+                    exclude_pat: h_exclude.clone(),
+                    max_kb: eff_max_kb,
+                    is_builtin: is_builtin_hook_id(h_id),
+                })
+                has_hook = false
+                h_id = ""
+                h_entry = ""
+                h_language = ""
+                h_files = ""
+                h_exclude = ""
+                h_max_kb = 0
+                h_args = []
+            }
+            cur_repo = cfg_unquote_yaml_scalar(val)
+            cur_rev = ""
+            in_hooks = false
+        } else if key == "rev" && !in_hooks {
+            cur_rev = cfg_unquote_yaml_scalar(val)
+        } else if key == "hooks" {
+            in_hooks = true
+        } else if key == "id" && is_list_item {
+            // Flush previous hook if open.
+            if has_hook && !h_id.is_empty() {
+                let eff_max_kb = cfg_apply_hook_args(h_args, mut h_max_kb, mut protected_branches)
+                if h_id == "check-added-large-files" && eff_max_kb == 0 {
+                    eff_max_kb = 500
+                }
+                hooks.push(HookSpec {
+                    id: h_id.clone(),
+                    repo: cur_repo.clone(),
+                    rev: cur_rev.clone(),
+                    entry: h_entry.clone(),
+                    language: h_language.clone(),
+                    files_pat: h_files.clone(),
+                    exclude_pat: h_exclude.clone(),
+                    max_kb: eff_max_kb,
+                    is_builtin: is_builtin_hook_id(h_id),
+                })
+            }
+            has_hook = true
+            in_hooks = true
+            h_id = cfg_unquote_yaml_scalar(val)
+            h_entry = ""
+            h_language = ""
+            h_files = ""
+            h_exclude = ""
+            h_max_kb = 0
+            h_args = []
+        } else if has_hook {
+            if key == "entry" {
+                h_entry = cfg_unquote_yaml_scalar(val)
+            } else if key == "language" {
+                h_language = cfg_unquote_yaml_scalar(val)
+            } else if key == "files" {
+                h_files = cfg_unquote_yaml_scalar(val)
+            } else if key == "exclude" {
+                h_exclude = cfg_unquote_yaml_scalar(val)
+            } else if key == "args" {
+                if val.starts_with("[") {
+                    let parsed = cfg_parse_inline_list(val)
+                    let ai: u64 = 0
+                    while ai < parsed.len() {
+                        h_args.push(parsed[ai].clone())
+                        ai += 1
+                    }
+                } else if val.is_empty() {
+                    in_args_block = true
+                    args_indent = indent
+                }
+            }
+        }
+        li += 1
+    }
+
+    // Flush final hook.
+    if has_hook && !h_id.is_empty() {
+        let eff_max_kb = cfg_apply_hook_args(h_args, mut h_max_kb, mut protected_branches)
+        if h_id == "check-added-large-files" && eff_max_kb == 0 {
+            eff_max_kb = 500
+        }
+        hooks.push(HookSpec {
+            id: h_id.clone(),
+            repo: cur_repo.clone(),
+            rev: cur_rev.clone(),
+            entry: h_entry.clone(),
+            language: h_language.clone(),
+            files_pat: h_files.clone(),
+            exclude_pat: h_exclude.clone(),
+            max_kb: eff_max_kb,
+            is_builtin: is_builtin_hook_id(h_id),
+        })
+    }
+
+    let hash_hex = std.enc.hex_32(std.hash.blake3(yaml_text))
+    ClotConfig {
+        hooks: hooks,
+        allowlist_paths: allowlist_paths,
+        protected_branches: protected_branches,
+        config_blake3_hex: hash_hex,
+    }
+}
+
+/// Extracts `[allowlist]` `paths = [...]` entries from a `.gitleaks.toml` file.
+pub fn parse_gitleaks_toml_allowlist(toml_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_allowlist = false
+    let in_paths_array = false
+    let lines = toml_text.lines()
+    let li: u64 = 0
+    while li < lines.len() {
+        let clean = cfg_strip_yaml_comment(lines[li])
+        if clean.is_empty() {
+            li += 1
+            continue
+        }
+        if clean.starts_with("[") && !in_paths_array {
+            in_allowlist = clean == "[allowlist]" || clean == "[[allowlist]]" || clean.ends_with(".allowlist]")
+            li += 1
+            continue
+        }
+        if !in_allowlist {
+            li += 1
+            continue
+        }
+        if in_paths_array {
+            let end_idx = clean.find("]") catch { NotFound => clean.len() }
+            let raw: [u8] = clean
+            let seg = cfg_bytes_to_str(raw, 0, end_idx)
+            let wrapped = "[$seg]"
+            let items = cfg_parse_inline_list(wrapped)
+            let ii: u64 = 0
+            while ii < items.len() {
+                cfg_push_unique_str(mut out, items[ii].clone())
+                ii += 1
+            }
+            if end_idx < clean.len() {
+                in_paths_array = false
+            }
+            li += 1
+            continue
+        }
+        if clean.starts_with("paths") {
+            let eq = clean.find("=") catch { NotFound => clean.len() }
+            if eq < clean.len() {
+                let raw: [u8] = clean
+                let rhs = cfg_bytes_to_str(raw, eq + 1, raw.len).trim()
+                if rhs.starts_with("[") && rhs.ends_with("]") {
+                    let items = cfg_parse_inline_list(rhs)
+                    let ii: u64 = 0
+                    while ii < items.len() {
+                        cfg_push_unique_str(mut out, items[ii].clone())
+                        ii += 1
+                    }
+                } else if rhs.starts_with("[") {
+                    let rbytes: [u8] = rhs
+                    let seg = cfg_bytes_to_str(rbytes, 1, rbytes.len)
+                    let items = cfg_parse_inline_list("[$seg]")
+                    let ii: u64 = 0
+                    while ii < items.len() {
+                        cfg_push_unique_str(mut out, items[ii].clone())
+                        ii += 1
+                    }
+                    in_paths_array = true
+                }
+            }
+        }
+        li += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fast bounded pattern matcher for `files:` / `exclude:` / allowlist patterns
+// ---------------------------------------------------------------------------
+
+priv fn cfg_to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn cfg_eq_byte(a: u8, b: u8, ci: bool) -> bool {
+    if ci { cfg_to_lower_ascii(a) == cfg_to_lower_ascii(b) } else { a == b }
+}
+
+/// Finds the matching `)` for `pat[open_idx] == '('`, respecting escapes and `[...]`.
+priv fn cfg_find_group_end(pat: [u8], open_idx: u64) -> u64 {
+    let depth: u64 = 0
+    let in_class = false
+    let i = open_idx
+    while i < pat.len {
+        let b = pat[i]
+        if b == '\\' && i + 1 < pat.len {
+            i += 2
+            continue
+        }
+        if in_class {
+            if b == ']' {
+                in_class = false
+            }
+        } else {
+            if b == '[' {
+                in_class = true
+            } else if b == '(' {
+                depth += 1
+            } else if b == ')' {
+                if depth <= 1 {
+                    return i
+                }
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    pat.len
+}
+
+/// Finds the matching `]` for `pat[open_idx] == '['`.
+priv fn cfg_find_class_end(pat: [u8], open_idx: u64) -> u64 {
+    let i = open_idx + 1
+    if i < pat.len && pat[i] == '^' {
+        i += 1
+    }
+    if i < pat.len && pat[i] == ']' {
+        i += 1
+    }
+    while i < pat.len {
+        if pat[i] == '\\' && i + 1 < pat.len {
+            i += 2
+            continue
+        }
+        if pat[i] == ']' {
+            return i
+        }
+        i += 1
+    }
+    pat.len
+}
+
+priv fn cfg_match_char_class(pat: [u8], open_idx: u64, close_idx: u64, ch: u8, ci: bool) -> bool {
+    let i = open_idx + 1
+    let negate = false
+    if i < close_idx && pat[i] == '^' {
+        negate = true
+        i += 1
+    }
+    let matched = false
+    while i < close_idx {
+        let lo = pat[i]
+        if lo == '\\' && i + 1 < close_idx {
+            lo = pat[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+        if i + 1 < close_idx && pat[i] == '-' {
+            let hi = pat[i + 1]
+            if hi == '\\' && i + 2 < close_idx {
+                hi = pat[i + 2]
+                i += 3
+            } else {
+                i += 2
+            }
+            let c_cmp = if ci { cfg_to_lower_ascii(ch) } else { ch }
+            let lo_cmp = if ci { cfg_to_lower_ascii(lo) } else { lo }
+            let hi_cmp = if ci { cfg_to_lower_ascii(hi) } else { hi }
+            if c_cmp >= lo_cmp && c_cmp <= hi_cmp {
+                matched = true
+            }
+        } else if cfg_eq_byte(ch, lo, ci) {
+            matched = true
+        }
+    }
+    if negate { !matched } else { matched }
+}
+
+/// Splits top-level `|` branches in `pat[start..end]` into `(b_start, b_end)` ranges.
+priv fn cfg_split_top_alternations(pat: [u8], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let branches: Vec<(u64, u64)> = []
+    let depth: u64 = 0
+    let in_class = false
+    let cur = start
+    let i = start
+    while i < end {
+        let b = pat[i]
+        if b == '\\' && i + 1 < end {
+            i += 2
+            continue
+        }
+        if in_class {
+            if b == ']' {
+                in_class = false
+            }
+        } else {
+            if b == '[' {
+                in_class = true
+            } else if b == '(' {
+                depth += 1
+            } else if b == ')' && depth > 0 {
+                depth -= 1
+            } else if b == '|' && depth == 0 {
+                branches.push((cur, i))
+                cur = i + 1
+            }
+        }
+        i += 1
+    }
+    branches.push((cur, end))
+    branches
+}
+
+/// Bounded recursive matcher for common pre-commit regex subset:
+/// `^`, `$`, `.`, `\x`, `[...]`, `(...)`, `(?:...)`, `|`, `?`, `*`, `+`.
+priv fn cfg_match_here(
+    text: [u8],
+    ti: u64,
+    pat: [u8],
+    pi: u64,
+    pend: u64,
+    ci: bool,
+    mut steps: u64,
+    depth: u64,
+) -> bool {
+    if steps == 0 || depth > 24 {
+        return false
+    }
+    steps -= 1
+
+    if pi >= pend {
+        return true
+    }
+
+    // Handle top-level alternation within [pi..pend]
+    let branches = cfg_split_top_alternations(pat, pi, pend)
+    if branches.len() > 1 {
+        let bi: u64 = 0
+        while bi < branches.len() {
+            let (bs, be) = branches[bi]
+            if cfg_match_here(text, ti, pat, bs, be, ci, mut steps, depth + 1) {
+                return true
+            }
+            bi += 1
+        }
+        return false
+    }
+
+    // Anchors
+    if pat[pi] == '^' {
+        if ti != 0 {
+            return false
+        }
+        return cfg_match_here(text, ti, pat, pi + 1, pend, ci, mut steps, depth + 1)
+    }
+    if pat[pi] == '$' && pi + 1 == pend {
+        return ti == text.len
+    }
+
+    // Group: (...) or (?:...)
+    if pat[pi] == '(' {
+        let gend = cfg_find_group_end(pat, pi)
+        if gend < pend {
+            let inner_start = pi + 1
+            if inner_start + 1 < gend && pat[inner_start] == '?' && pat[inner_start + 1] == ':' {
+                inner_start += 2
+            }
+            let after = gend + 1
+            let quant: u8 = 0
+            if after < pend && (pat[after] == '?' || pat[after] == '*' || pat[after] == '+') {
+                quant = pat[after]
+                after += 1
+            }
+            // Try matching group branches then rest of pattern.
+            let gbranches = cfg_split_top_alternations(pat, inner_start, gend)
+            if quant == '?' || quant == '*' {
+                if cfg_match_here(text, ti, pat, after, pend, ci, mut steps, depth + 1) {
+                    return true
+                }
+            }
+            let bi: u64 = 0
+            while bi < gbranches.len() {
+                let (bs, be) = gbranches[bi]
+                // Try every split point k >= ti where branch matches text[ti..k]
+                let k = ti
+                while k <= text.len {
+                    if cfg_match_exact(text, ti, k, pat, bs, be, ci, mut steps, depth + 1) {
+                        if quant == '*' || quant == '+' {
+                            if k > ti && cfg_match_here(text, k, pat, pi, pend, ci, mut steps, depth + 1) {
+                                return true
+                            }
+                        }
+                        if cfg_match_here(text, k, pat, after, pend, ci, mut steps, depth + 1) {
+                            return true
+                        }
+                    }
+                    k += 1
+                }
+                bi += 1
+            }
+            return false
+        }
+    }
+
+    // Determine single atom extent [pi..atom_end]
+    let atom_end = pi + 1
+    let is_class = false
+    let is_esc = false
+    let is_dot = false
+    if pat[pi] == '\\' && pi + 1 < pend {
+        is_esc = true
+        atom_end = pi + 2
+    } else if pat[pi] == '[' {
+        let cend = cfg_find_class_end(pat, pi)
+        if cend < pend {
+            is_class = true
+            atom_end = cend + 1
+        }
+    } else if pat[pi] == '.' {
+        is_dot = true
+    }
+
+    let quant: u8 = 0
+    let next_pi = atom_end
+    if atom_end < pend && (pat[atom_end] == '?' || pat[atom_end] == '*' || pat[atom_end] == '+') {
+        quant = pat[atom_end]
+        next_pi = atom_end + 1
+    }
+
+    if quant == '?' {
+        if ti < text.len && cfg_atom_matches(pat, pi, atom_end, is_class, is_esc, is_dot, text[ti], ci) {
+            if cfg_match_here(text, ti + 1, pat, next_pi, pend, ci, mut steps, depth + 1) {
+                return true
+            }
+        }
+        return cfg_match_here(text, ti, pat, next_pi, pend, ci, mut steps, depth + 1)
+    }
+
+    if quant == '*' || quant == '+' {
+        let min_rep: u64 = if quant == '+' { 1 } else { 0 }
+        let max_ti = ti
+        while max_ti < text.len && cfg_atom_matches(pat, pi, atom_end, is_class, is_esc, is_dot, text[max_ti], ci) {
+            max_ti += 1
+        }
+        if max_ti - ti < min_rep {
+            return false
+        }
+        let try_ti = max_ti
+        while true {
+            if cfg_match_here(text, try_ti, pat, next_pi, pend, ci, mut steps, depth + 1) {
+                return true
+            }
+            if try_ti <= ti + min_rep {
+                break
+            }
+            try_ti -= 1
+        }
+        return false
+    }
+
+    if ti < text.len && cfg_atom_matches(pat, pi, atom_end, is_class, is_esc, is_dot, text[ti], ci) {
+        return cfg_match_here(text, ti + 1, pat, next_pi, pend, ci, mut steps, depth + 1)
+    }
+    false
+}
+
+priv fn cfg_match_exact(
+    text: [u8],
+    t_start: u64,
+    t_end: u64,
+    pat: [u8],
+    pi: u64,
+    pend: u64,
+    ci: bool,
+    mut steps: u64,
+    depth: u64,
+) -> bool {
+    let sub = cfg_bytes_to_str(text, t_start, t_end)
+    let sub_bytes: [u8] = sub
+    // Check that pat[pi..pend] matches sub_bytes from 0 to sub_bytes.len exactly.
+    let anchored = std.bytes.Bytes.with_capacity((pend - pi) + 2)
+    let i = pi
+    while i < pend {
+        anchored.push_byte(pat[i])
+        i += 1
+    }
+    anchored.push_byte('$')
+    let pat_s = (try anchored.to_str()).unwrap_or("")
+    let pbytes: [u8] = pat_s
+    cfg_match_here(sub_bytes, 0, pbytes, 0, pbytes.len, ci, mut steps, depth + 1)
+}
+
+priv fn cfg_atom_matches(
+    pat: [u8],
+    pi: u64,
+    atom_end: u64,
+    is_class: bool,
+    is_esc: bool,
+    is_dot: bool,
+    ch: u8,
+    ci: bool,
+) -> bool {
+    if is_dot {
+        return ch != '\n'
+    }
+    if is_class {
+        return cfg_match_char_class(pat, pi, atom_end - 1, ch, ci)
+    }
+    if is_esc {
+        let e = pat[pi + 1]
+        if e == 'd' {
+            return ch >= '0' && ch <= '9'
+        }
+        if e == 'w' {
+            return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+        }
+        if e == 's' {
+            return cfg_is_ws(ch) || ch == '\n'
+        }
+        return cfg_eq_byte(ch, e, ci)
+    }
+    cfg_eq_byte(ch, pat[pi], ci)
+}
+
+priv fn cfg_pattern_matches_path(path: str, raw_pat: str) -> bool {
+    if raw_pat.is_empty() {
+        return true
+    }
+    let ci = false
+    let pat = raw_pat.clone()
+    if pat.starts_with("(?i)") {
+        ci = true
+        let rb: [u8] = pat
+        pat = cfg_bytes_to_str(rb, 4, rb.len)
+    } else if pat.starts_with("(?x)") {
+        let rb: [u8] = pat
+        let stripped = std.bytes.Bytes.with_capacity(rb.len)
+        let i: u64 = 4
+        while i < rb.len {
+            if !cfg_is_ws(rb[i]) && rb[i] != '\n' {
+                stripped.push_byte(rb[i])
+            }
+            i += 1
+        }
+        pat = (try stripped.to_str()).unwrap_or("")
+    }
+
+    let tbytes: [u8] = path
+    let pbytes: [u8] = pat
+    if pbytes.len == 0 {
+        return true
+    }
+
+    // Split top-level alternations first so `^a|b$` handles each branch's anchor cleanly.
+    let branches = cfg_split_top_alternations(pbytes, 0, pbytes.len)
+    let bi: u64 = 0
+    while bi < branches.len() {
+        let (bs, be) = branches[bi]
+        if bs < be && pbytes[bs] == '^' {
+            let steps: u64 = 4096
+            if cfg_match_here(tbytes, 0, pbytes, bs + 1, be, ci, mut steps, 0) {
+                return true
+            }
+        } else {
+            let start: u64 = 0
+            while start <= tbytes.len {
+                let steps: u64 = 4096
+                if cfg_match_here(tbytes, start, pbytes, bs, be, ci, mut steps, 0) {
+                    return true
+                }
+                start += 1
+            }
+        }
+        bi += 1
+    }
+    false
+}
+
+/// Returns `true` when `path` should be checked by a hook given its `files_pat`,
+/// `exclude_pat`, and global `allowlist` path patterns.
+pub fn should_check_path(
+    path: str,
+    files_pat: str,
+    exclude_pat: str,
+    allowlist: Vec<str>,
+) -> bool {
+    let i: u64 = 0
+    while i < allowlist.len() {
+        let pat = allowlist[i]
+        if !pat.is_empty() && cfg_pattern_matches_path(path, pat) {
+            return false
+        }
+        i += 1
+    }
+    if !exclude_pat.is_empty() && cfg_pattern_matches_path(path, exclude_pat) {
+        return false
+    }
+    if files_pat.is_empty() {
+        return true
+    }
+    cfg_pattern_matches_path(path, files_pat)
+}

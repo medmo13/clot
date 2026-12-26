@@ -1,0 +1,19 @@
+Package {
+    name: "clot"
+    version: "0.1.0"
+    entry: "clot.main"
+    ffi: Ffi {
+        symbols: ["clot_fs_*", "clot_sandbox_*"]
+        common: Link { c_sources: ["native/clot_fs.c", "native/clot_sandbox.c"] }
+        linux: Link { libs: ["dl"] }
+    }
+    deps: [
+        Dep { name: "clot.core", caps: [] }
+        Dep { name: "toml", caps: [] }
+        Dep { name: "yaml", caps: [] }
+        Dep { name: "regex", caps: [] }
+        Dep { name: "jsonrpc", caps: [] }
+        Dep { name: "mcp", caps: [] }
+        Dep { name: "mcp.stdio", caps: [.Stdio] }
+    ]
+}

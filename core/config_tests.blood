@@ -1,0 +1,166 @@
+namespace clot.core
+
+test "default_config returns built-in hooks and deterministic blake3 hex" {
+    let cfg = default_config()
+    assert cfg.hooks.len() == 9
+    assert cfg.config_blake3_hex.len() == 64
+    assert cfg.config_blake3_hex == default_config().config_blake3_hex
+    assert cfg.protected_branches.len() == 2
+    assert cfg.protected_branches[0] == "main"
+    assert cfg.protected_branches[1] == "master"
+
+    let found_gitleaks = false
+    let found_large = false
+    let i: u64 = 0
+    while i < cfg.hooks.len() {
+        assert cfg.hooks[i].is_builtin
+        if cfg.hooks[i].id == "gitleaks" {
+            found_gitleaks = true
+        }
+        if cfg.hooks[i].id == "check-added-large-files" {
+            found_large = true
+            assert cfg.hooks[i].max_kb == 500
+        }
+        i += 1
+    }
+    assert found_gitleaks
+    assert found_large
+}
+
+test "parse_precommit_yaml handles multi-repo config with builtins, gitleaks, and local hook" {
+    let yaml = """
+# Realistic .pre-commit-config.yaml
+exclude: '^vendor/|\\.lock$'
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: '\\.md$'
+      - id: end-of-file-fixer
+      - id: check-added-large-files
+        args: [--maxkb=1024] # allow up to 1 MB
+      - id: check-yaml
+        files: '\\.ya?ml$'
+      - id: no-commit-to-branch
+        args:
+          - --branch
+          - main
+          - --branch=release
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.18.4
+    hooks:
+      - id: gitleaks
+  - repo: local
+    hooks:
+      - id: custom-lint
+        name: Custom Python Lint
+        entry: "python3 scripts/lint.py --flag # not a comment"
+        language: system
+        files: '\\.py$'
+        exclude: '^tests/fixtures/'
+"""
+    let cfg = parse_precommit_yaml(yaml)
+    assert cfg.config_blake3_hex.len() == 64
+    assert cfg.allowlist_paths.len() == 1
+    assert cfg.allowlist_paths[0] == r"^vendor/|\.lock$"
+    assert cfg.protected_branches.len() == 2
+    assert cfg.protected_branches[0] == "main"
+    assert cfg.protected_branches[1] == "release"
+
+    assert cfg.hooks.len() == 7
+
+    // Hook 0: trailing-whitespace
+    let h0 = cfg.hooks[0]
+    assert h0.id == "trailing-whitespace"
+    assert h0.repo == "https://github.com/pre-commit/pre-commit-hooks"
+    assert h0.rev == "v4.6.0"
+    assert h0.exclude_pat == r"\.md$"
+    assert h0.is_builtin
+
+    // Hook 1: end-of-file-fixer
+    assert cfg.hooks[1].id == "end-of-file-fixer"
+    assert cfg.hooks[1].is_builtin
+
+    // Hook 2: check-added-large-files with custom --maxkb=1024
+    let h2 = cfg.hooks[2]
+    assert h2.id == "check-added-large-files"
+    assert h2.max_kb == 1024
+    assert h2.is_builtin
+
+    // Hook 3: check-yaml
+    let h3 = cfg.hooks[3]
+    assert h3.id == "check-yaml"
+    assert h3.files_pat == r"\.ya?ml$"
+    assert h3.is_builtin
+
+    // Hook 4: no-commit-to-branch
+    assert cfg.hooks[4].id == "no-commit-to-branch"
+    assert cfg.hooks[4].is_builtin
+
+    // Hook 5: gitleaks
+    let h5 = cfg.hooks[5]
+    assert h5.id == "gitleaks"
+    assert h5.repo == "https://github.com/gitleaks/gitleaks"
+    assert h5.rev == "v8.18.4"
+    assert h5.is_builtin
+
+    // Hook 6: local custom hook
+    let h6 = cfg.hooks[6]
+    assert h6.id == "custom-lint"
+    assert h6.repo == "local"
+    assert h6.rev == ""
+    assert h6.entry == "python3 scripts/lint.py --flag # not a comment"
+    assert h6.language == "system"
+    assert h6.files_pat == r"\.py$"
+    assert h6.exclude_pat == "^tests/fixtures/"
+    assert h6.max_kb == 0
+    assert !h6.is_builtin
+}
+
+test "should_check_path matches suffixes, alternations, excludes, and allowlists" {
+    let allow: Vec<str> = []
+    allow.push(r"^vendor/")
+    allow.push(r"\.lock$")
+
+    // Python pattern
+    assert should_check_path("src/app.py", r"\.py$", "", allow)
+    assert !should_check_path("src/app.pyc", r"\.py$", "", allow)
+    assert !should_check_path("vendor/lib.py", r"\.py$", "", allow)
+
+    // YAML optional quantifier pattern
+    assert should_check_path(".github/workflows/ci.yml", r"\.ya?ml$", "", allow)
+    assert should_check_path("config/settings.yaml", r"\.ya?ml$", "", allow)
+    assert !should_check_path("config/settings.toml", r"\.ya?ml$", "", allow)
+
+    // TOML and JSON
+    assert should_check_path("pyproject.toml", r"\.toml$", "", allow)
+    assert should_check_path("package.json", r"\.json$", r"package-lock\.json$", allow)
+    assert !should_check_path("package-lock.json", r"\.json$", r"package-lock\.json$", allow)
+
+    // Global allowlist lock exclusion
+    assert !should_check_path("Cargo.lock", "", "", allow)
+    assert should_check_path("Cargo.toml", "", "", allow)
+
+    // Alternation and exclude
+    assert should_check_path("src/main.py", r"\.(py|pyi)$", r"^tests/fixtures/", allow)
+    assert should_check_path("src/types.pyi", r"\.(py|pyi)$", r"^tests/fixtures/", allow)
+    assert !should_check_path("tests/fixtures/sample.py", r"\.(py|pyi)$", r"^tests/fixtures/", allow)
+}
+
+test "parse_gitleaks_toml_allowlist extracts inline and multiline path lists" {
+    let toml = """
+title = "gitleaks config"
+
+[allowlist]
+description = "ignore test fixtures"
+paths = [
+  "tests/fixtures/.*",
+  'vendor/.*',
+]
+"""
+    let paths = parse_gitleaks_toml_allowlist(toml)
+    assert paths.len() == 2
+    assert paths[0] == "tests/fixtures/.*"
+    assert paths[1] == "vendor/.*"
+}

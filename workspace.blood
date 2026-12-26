@@ -1,0 +1,12 @@
+Workspace {
+    members: [
+        "core"
+        "cli"
+        "vendor/pkg/toml"
+        "vendor/pkg/yaml"
+        "vendor/pkg/regex"
+        "vendor/pkg/jsonrpc"
+        "vendor/pkg/mcp"
+        "vendor/pkg/mcp/stdio"
+    ]
+}

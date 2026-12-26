@@ -1,0 +1,232 @@
+/// `std.sys.SimFs` (`sim_fs_cut_sweep`) power-loss crash-consistency proofs for
+/// `cas_verdict_put`, `cas_write_fixed_file_durable`, and `cas_index_save_durable`,
+/// plus zero-allocation `@budget` checks and batch verdict index tests.
+namespace clot
+
+priv fn sample_old_file() -> Vec<u8> { std.bytes.of_str("def f():\n    return 1   \n") }
+priv fn sample_fixed_file() -> Vec<u8> { std.bytes.of_str("def f():\n    return 1\n") }
+
+priv fn test_cfg_hash() -> str { "a1b2c3d4e5f60708" }
+priv fn test_hook_id() -> str { "trailing-whitespace" }
+priv fn test_blob_hash() -> str { "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }
+
+priv fn verdict_cut_setup() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/cache")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/cache"))?
+}
+
+priv fn test_verdict_key() -> VerdictKey {
+    VerdictKey {
+        config_hash: test_cfg_hash()
+        hook_id: test_hook_id()
+        blob_hash: test_blob_hash()
+    }
+}
+
+priv fn verdict_cut_run() needs { std.sys.Fs } fails { std.sys.IoError } {
+    cas_verdict_put("/cache", test_verdict_key())?
+}
+
+priv fn verdict_cut_verify() -> bool needs { std.sys.Fs } {
+    let p = cas_verdict_path("/cache", test_verdict_key())
+    let ex = (try std.sys.Fs.exists(p)).unwrap_or(false)
+    if !ex { return true }
+    let got = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let expected = "${VERDICT_MARKER_PREFIX}${verdict_digest_hex(test_cfg_hash(), test_hook_id(), test_blob_hash())}"
+    got == expected
+}
+
+priv layer VerdictPutCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { verdict_cut_setup()? }
+    fn run() fails { std.sys.IoError } { verdict_cut_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { verdict_cut_verify() }
+}
+
+priv fn fix_cut_setup() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/src")?
+    let old_b = sample_old_file()
+    cas_write_fixed_file_durable("/repo/src/app.py", old_b.view_of())?
+}
+
+priv fn fix_cut_run() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let new_b = sample_fixed_file()
+    cas_write_fixed_file_durable("/repo/src/app.py", new_b.view_of())?
+}
+
+priv fn fix_cut_verify() -> bool needs { std.sys.Fs } {
+    let got = std.sys.Fs.read("/repo/src/app.py") catch {
+        std.sys.IoError { .. } => return false
+    }
+    got == sample_old_file() || got == sample_fixed_file()
+}
+
+priv fn broken_inplace_fix_run() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/repo/src/app.py", std.sys.OpenHow.Truncate)?
+    let w = try std.sys.Fs.write_all(fd, sample_fixed_file().view_of())
+    std.sys.Fs.close(move fd)?
+    if w is .Err(e) { fail e }
+}
+
+priv layer FixRewriteCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { fix_cut_setup()? }
+    fn run() fails { std.sys.IoError } { fix_cut_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { fix_cut_verify() }
+}
+
+priv layer BrokenInplaceFixCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { fix_cut_setup()? }
+    fn run() fails { std.sys.IoError } { broken_inplace_fix_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { fix_cut_verify() }
+}
+
+priv fn index_cut_setup() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/cache")?
+    let empty = VerdictIndex { data: [], count: 0u64 }
+    let d1 = verdict_digest_bytes(test_cfg_hash(), test_hook_id(), "blob-1")
+    cas_index_save_durable("/cache", test_cfg_hash(), empty, [d1])?
+}
+
+priv fn index_cut_run() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let idx = cas_index_load("/cache", test_cfg_hash())
+    let d2 = verdict_digest_bytes(test_cfg_hash(), test_hook_id(), "blob-2")
+    cas_index_save_durable("/cache", test_cfg_hash(), idx, [d2])?
+}
+
+priv fn index_cut_verify() -> bool needs { std.sys.Fs } {
+    let idx = cas_index_load("/cache", test_cfg_hash())
+    let has1 = cas_index_contains(idx, test_cfg_hash(), test_hook_id(), "blob-1")
+    let has2 = cas_index_contains(idx, test_cfg_hash(), test_hook_id(), "blob-2")
+    if idx.count == 1u64 { return has1 && !has2 }
+    if idx.count == 2u64 { return has1 && has2 }
+    false
+}
+
+priv layer IndexSaveCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { index_cut_setup()? }
+    fn run() fails { std.sys.IoError } { index_cut_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { index_cut_verify() }
+}
+
+test "cas_verdict_put survives sim_fs_cut_sweep across all power-loss cuts" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, VerdictPutCutTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() >= 2u64 && sweep.checks() > sweep.edges()
+}
+
+test "cas_write_fixed_file_durable survives sim_fs_cut_sweep across all power-loss cuts" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, FixRewriteCutTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() >= 2u64 && sweep.checks() > sweep.edges()
+}
+
+test "sim_fs_cut_sweep rejects an unflushed in-place file rewrite" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, BrokenInplaceFixCutTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert !sweep.passed()
+}
+
+test "cas_index_save_durable survives sim_fs_cut_sweep across all power-loss cuts" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, IndexSaveCutTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() >= 2u64 && sweep.checks() > sweep.edges()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hex_budget_probe(digest: [u8; 32], mut out: std.bytes.Bytes) {
+    bytes32_to_hex_into(digest, mut out)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn index_lookup_budget_probe(idx: VerdictIndex, digest: [u8; 32]) -> bool {
+    cas_index_contains_digest(idx, digest)
+}
+
+test "compact verdict index handles 100 entries with dedup and zero-alloc binary search" {
+    let ok: bool = provide { std.sys.MemFs } {
+        let cfg = test_cfg_hash()
+        let hook = test_hook_id()
+        let empty = VerdictIndex { data: [], count: 0u64 }
+        let batch: Vec<[u8; 32]> = Vec.with_capacity(105u64)
+        let i: u64 = 0u64
+        while i < 100u64 {
+            batch.push(verdict_digest_bytes(cfg, hook, "file-blob-${i}"))
+            i += 1u64
+        }
+        // Add 5 duplicates to verify deduplication.
+        batch.push(verdict_digest_bytes(cfg, hook, "file-blob-0"))
+        batch.push(verdict_digest_bytes(cfg, hook, "file-blob-42"))
+        batch.push(verdict_digest_bytes(cfg, hook, "file-blob-99"))
+        batch.push(verdict_digest_bytes(cfg, hook, "file-blob-1"))
+        batch.push(verdict_digest_bytes(cfg, hook, "file-blob-50"))
+
+        let sr = try cas_index_save_durable("/cache", cfg, empty, batch)
+        if sr is .Err(_) {
+            false
+        } else {
+            let loaded = cas_index_load("/cache", cfg)
+            if loaded.count != 100u64 {
+                false
+            } else {
+                let d42 = verdict_digest_bytes(cfg, hook, "file-blob-42")
+                let d_miss = verdict_digest_bytes(cfg, hook, "file-blob-999")
+                let hit42 = index_lookup_budget_probe(loaded, d42)
+                let miss999 = index_lookup_budget_probe(loaded, d_miss)
+                hit42 && !miss999
+            }
+        }
+    }
+    assert ok
+}
+
+test "cas_verdict_hit and blob_blake3_hex round-trip cleanly" {
+    let h = blob_blake3_hex(std.bytes.of_str("hello clot").view_of())
+    assert h.len() == 64u64
+    let d: [u8; 32] = [0xabu8; 32]
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    hex_budget_probe(d, mut out)
+    assert out.len() == 64u64
+
+    let ok: bool = provide { std.sys.MemFs, ClotFsSys } {
+        let key = VerdictKey {
+            config_hash: test_cfg_hash()
+            hook_id: test_hook_id()
+            blob_hash: h
+        }
+        if cas_verdict_hit("/cache", key) {
+            false
+        } else {
+            let pr = try cas_verdict_put("/cache", key)
+            if pr is .Err(_) {
+                false
+            } else {
+                let p = cas_verdict_path("/cache", key)
+                let ex_fast = clot_fs_exists_fast(p)
+                let chmod_rc = clot_fs_chmod_exec(p)
+                let sync_rc = clot_fs_sync_dir("/cache")
+                cas_verdict_hit("/cache", key) && ex_fast && chmod_rc == 0i32 && sync_rc == 0i32
+            }
+        }
+    }
+    assert ok
+}
+
+test "default_cache_dir resolves CLOT_CACHE_DIR or HOME fallback" {
+    let dir = provide { std.sys.Host } {
+        default_cache_dir()
+    }
+    assert !dir.is_empty()
+}

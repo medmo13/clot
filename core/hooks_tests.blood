@@ -1,0 +1,221 @@
+/// Tests for built-in native pre-commit hooks in `clot.core`.
+namespace clot.core;
+
+priv fn hooks_test_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hooks_test_ws_zero_alloc(buf: [u8]) -> bool {
+    clean_whitespace_fast(buf)
+}
+
+test "is_builtin_hook recognizes all 11 hooks and rejects unknown" {
+    assert is_builtin_hook("trailing-whitespace")
+    assert is_builtin_hook("end-of-file-fixer")
+    assert is_builtin_hook("mixed-line-ending")
+    assert is_builtin_hook("check-merge-conflict")
+    assert is_builtin_hook("check-added-large-files")
+    assert is_builtin_hook("check-json")
+    assert is_builtin_hook("check-toml")
+    assert is_builtin_hook("check-yaml")
+    assert is_builtin_hook("detect-private-key")
+    assert is_builtin_hook("gitleaks")
+    assert is_builtin_hook("clot-secrets")
+    assert is_builtin_hook("check-executables-have-shebangs")
+    assert !is_builtin_hook("unknown-custom-hook")
+}
+
+test "clean_whitespace_fast runs with zero heap allocations" {
+    let clean = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..128 {
+        clean.push_str("let x: u64 = 42\n")
+    }
+    let clean_vec = std.bytes.Bytes.into_vec(move clean)
+    assert hooks_test_ws_zero_alloc(clean_vec)
+
+    let dirty = hooks_test_bytes("good line\nbad line   \n")
+    assert !hooks_test_ws_zero_alloc(dirty)
+
+    let dirty_crlf = hooks_test_bytes("good line\r\nbad line\t\r\n")
+    assert !hooks_test_ws_zero_alloc(dirty_crlf)
+
+    let dirty_eof = hooks_test_bytes("no newline ")
+    assert !hooks_test_ws_zero_alloc(dirty_eof)
+}
+
+test "trailing-whitespace detects and auto-fixes LF and CRLF" {
+    let clean = hooks_test_bytes("alpha\nbeta\n")
+    let r_clean = run_builtin_hook("trailing-whitespace", "a.txt", clean, true, 500)
+    assert r_clean.ok
+    assert r_clean.issues.is_empty()
+    assert r_clean.fixed_bytes.is_none()
+
+    let dirty = hooks_test_bytes("alpha  \nbeta\t\r\ngamma ")
+    let r_check = run_builtin_hook("trailing-whitespace", "a.txt", dirty, false, 500)
+    assert !r_check.ok
+    assert r_check.issues.len() == 3
+    assert r_check.issues[0].line == 1
+    assert r_check.issues[1].line == 2
+    assert r_check.issues[2].line == 3
+    assert !r_check.issues[0].fixed
+    assert r_check.fixed_bytes.is_none()
+
+    let r_fix = run_builtin_hook("trailing-whitespace", "a.txt", dirty, true, 500)
+    assert !r_fix.ok
+    assert r_fix.issues.len() == 3
+    assert r_fix.issues[0].fixed
+    let .Some(fixed) = r_fix.fixed_bytes else {
+        assert false
+        return
+    }
+    let want = hooks_test_bytes("alpha\nbeta\r\ngamma")
+    assert std.bytes.eq(fixed, want)
+}
+
+test "end-of-file-fixer handles empty, missing newline, and extra newlines" {
+    let empty: Vec<u8> = []
+    let r_empty = run_builtin_hook("end-of-file-fixer", "empty.txt", empty, true, 500)
+    assert r_empty.ok
+
+    let ok_buf = hooks_test_bytes("hello\n")
+    let r_ok = run_builtin_hook("end-of-file-fixer", "ok.txt", ok_buf, true, 500)
+    assert r_ok.ok
+
+    let no_nl = hooks_test_bytes("hello")
+    let r_no_nl = run_builtin_hook("end-of-file-fixer", "no.txt", no_nl, true, 500)
+    assert !r_no_nl.ok
+    assert r_no_nl.issues.len() == 1
+    assert r_no_nl.issues[0].fixed
+    let .Some(fixed_no_nl) = r_no_nl.fixed_bytes else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(fixed_no_nl, hooks_test_bytes("hello\n"))
+
+    let extra_nl = hooks_test_bytes("hello\n\n\n")
+    let r_extra = run_builtin_hook("end-of-file-fixer", "extra.txt", extra_nl, true, 500)
+    assert !r_extra.ok
+    assert r_extra.issues.len() == 1
+    let .Some(fixed_extra) = r_extra.fixed_bytes else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(fixed_extra, hooks_test_bytes("hello\n"))
+}
+
+test "mixed-line-ending detects mix and normalizes to LF" {
+    let lf_only = hooks_test_bytes("a\nb\nc\n")
+    assert run_builtin_hook("mixed-line-ending", "lf.txt", lf_only, true, 500).ok
+
+    let crlf_only = hooks_test_bytes("a\r\nb\r\n")
+    assert run_builtin_hook("mixed-line-ending", "crlf.txt", crlf_only, true, 500).ok
+
+    let mixed = hooks_test_bytes("a\r\nb\nc\r\n")
+    let r_fix = run_builtin_hook("mixed-line-ending", "mix.txt", mixed, true, 500)
+    assert !r_fix.ok
+    assert r_fix.issues.len() == 1
+    assert r_fix.issues[0].fixed
+    let .Some(fixed) = r_fix.fixed_bytes else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(fixed, hooks_test_bytes("a\nb\nc\n"))
+}
+
+test "check-merge-conflict detects conflict markers" {
+    let clean = hooks_test_bytes("fn main() {}\n")
+    assert run_builtin_hook("check-merge-conflict", "main.blood", clean, false, 500).ok
+
+    let conflicted = hooks_test_bytes("ok\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> branch\n")
+    let r = run_builtin_hook("check-merge-conflict", "main.blood", conflicted, false, 500)
+    assert !r.ok
+    assert r.issues.len() == 3
+    assert r.issues[0].line == 2
+    assert r.issues[1].line == 4
+    assert r.issues[2].line == 6
+}
+
+test "check-added-large-files enforces max_kb limit" {
+    let small = hooks_test_bytes("tiny file\n")
+    assert run_builtin_hook("check-added-large-files", "small.bin", small, false, 1).ok
+
+    let big = Vec.filled<u8>(2048, 65u8)
+    let r = run_builtin_hook("check-added-large-files", "big.bin", big, false, 1)
+    assert !r.ok
+    assert r.issues.len() == 1
+}
+
+test "check-json validates JSON syntax" {
+    let good = hooks_test_bytes("{\"name\": \"clot\", \"ok\": true}\n")
+    assert run_builtin_hook("check-json", "cfg.json", good, false, 500).ok
+
+    let bad = hooks_test_bytes("{\n  \"name\": \"clot\",\n}\n")
+    let r = run_builtin_hook("check-json", "cfg.json", bad, false, 500)
+    assert !r.ok
+    assert r.issues.len() == 1
+    assert r.issues[0].line >= 2
+}
+
+test "check-toml validates TOML syntax" {
+    let good = hooks_test_bytes("[package]\nname = \"clot\"\n")
+    assert run_builtin_hook("check-toml", "Cargo.toml", good, false, 500).ok
+
+    let bad = hooks_test_bytes("[package\nname = \"clot\"\n")
+    let r = run_builtin_hook("check-toml", "Cargo.toml", bad, false, 500)
+    assert !r.ok
+    assert r.issues.len() == 1
+    assert r.issues[0].line == 1
+}
+
+test "check-yaml validates YAML syntax" {
+    let good = hooks_test_bytes("repos:\n  - repo: local\n    hooks:\n      - id: clot-secrets\n")
+    assert run_builtin_hook("check-yaml", ".pre-commit-config.yaml", good, false, 500).ok
+
+    let bad = hooks_test_bytes("repos:\n  - [unclosed\n")
+    let r = run_builtin_hook("check-yaml", ".pre-commit-config.yaml", bad, false, 500)
+    assert !r.ok
+    assert r.issues.len() == 1
+}
+
+test "detect-private-key and gitleaks/clot-secrets detect credentials" {
+    let clean = hooks_test_bytes("pub fn add(a: u64, b: u64) -> u64 { a + b }\n")
+    assert run_builtin_hook("detect-private-key", "lib.blood", clean, false, 500).ok
+    assert run_builtin_hook("gitleaks", "lib.blood", clean, false, 500).ok
+    assert run_builtin_hook("clot-secrets", "lib.blood", clean, false, 500).ok
+
+    let pem = hooks_test_bytes("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n")
+    let r_pem = run_builtin_hook("detect-private-key", "id_rsa", pem, false, 500)
+    assert !r_pem.ok
+    assert r_pem.issues.len() >= 1
+    assert r_pem.issues[0].line == 1
+
+    let aws = hooks_test_bytes("aws_key = \"AKIAIOSFODNN7EXAMPLE\"\n")
+    let r_sec = run_builtin_hook("clot-secrets", "env.txt", aws, false, 500)
+    assert !r_sec.ok
+    assert r_sec.issues.len() >= 1
+    assert r_sec.issues[0].hook_id == "clot-secrets"
+}
+
+test "check-executables-have-shebangs checks #! prefix" {
+    let empty: Vec<u8> = []
+    assert run_builtin_hook("check-executables-have-shebangs", "empty.sh", empty, false, 500).ok
+
+    let good = hooks_test_bytes("#!/usr/bin/env bash\necho hi\n")
+    assert run_builtin_hook("check-executables-have-shebangs", "run.sh", good, false, 500).ok
+
+    let bad = hooks_test_bytes("echo hi\n")
+    let r = run_builtin_hook("check-executables-have-shebangs", "run.sh", bad, false, 500)
+    assert !r.ok
+    assert r.issues.len() == 1
+    assert r.issues[0].line == 1
+}
+
+test "check_case_conflicts catches case-insensitive filename collisions" {
+    let paths: Vec<str> = ["README.md", "src/Main.blood", "readme.md", "src/main.blood", "src/util.blood"]
+    let issues = check_case_conflicts(paths)
+    assert issues.len() == 2
+    assert issues[0].hook_id == "check-case-conflict"
+    assert issues[0].path == "readme.md"
+    assert issues[1].path == "src/main.blood"
+}

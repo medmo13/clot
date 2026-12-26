@@ -1,0 +1,150 @@
+/// Unit tests for Git `.git/index` v2/v3 binary parsing, protected-branch detection,
+/// and zero-allocation `@budget(max_heap_allocs: 0)` header counting.
+namespace clot.core
+
+priv fn push_index_entry_v2(
+    mut out: std.bytes.Bytes,
+    mode: u32,
+    size: u32,
+    oid: [u8],
+    stage: u8,
+    path: str,
+) {
+    let start_len = out.len()
+    // ctime_s, ctime_ns, mtime_s, mtime_ns, dev, ino (24 bytes)
+    out.push_u32_be(1700000000u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(1700000001u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(2049u32)
+    out.push_u32_be(12345u32)
+    // mode (4 bytes)
+    out.push_u32_be(mode)
+    // uid, gid (8 bytes)
+    out.push_u32_be(1000u32)
+    out.push_u32_be(1000u32)
+    // size (4 bytes)
+    out.push_u32_be(size)
+    // 20-byte SHA-1 OID
+    out.push_bytes(oid)
+    // 16-bit flags: stage in bits 13..12, path len in bits 11..0
+    let name_len = if path.len() < 0x0FFFu64 { path.len().to_u16() } else { 0x0FFFu16 }
+    let flags: u16 = ((stage.to_u16() & 0x0003u16) << 12u16) | name_len
+    out.push_u16_be(flags)
+    // NUL-terminated path + 1..8 NUL bytes to 8-byte entry alignment
+    out.push_str(path)
+    let raw_len = out.len() - start_len
+    let padded_len = ((raw_len + 8u64) / 8u64) * 8u64
+    let pad_bytes = padded_len - raw_len
+    for _ in 0u64..pad_bytes {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn build_v2_fixture() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    // Header: "DIRC", version 2, 2 entries
+    out.push_str("DIRC")
+    out.push_u32_be(2u32)
+    out.push_u32_be(2u32)
+
+    let oid1: Vec<u8> = [
+        0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32,
+        0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x00, 0x11, 0x22, 0x33,
+    ]
+    let oid2: Vec<u8> = [
+        0xdeu8, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x01, 0x02,
+        0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+    ]
+
+    push_index_entry_v2(mut out, 0x81A4u32, 421u32, oid1.view_of(), 0u8, "src/app.py")
+    push_index_entry_v2(mut out, 0x81EDu32, 1024u32, oid2.view_of(), 2u8, "scripts/deploy.sh")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_entries_budget_probe(buf: [u8]) -> u32 {
+    count_git_index_entries_fast(buf)
+}
+
+test "parse_git_index decodes real DIRC v2 fixture with 2 entries" {
+    let fixture = build_v2_fixture()
+    let entries: Vec<IndexEntry> = parse_git_index(fixture.view_of()) catch {
+        e => {
+            dbg(e)
+            assert false
+            []
+        }
+    }
+    assert entries.len() == 2u64
+
+    assert entries[0u64].path == "src/app.py"
+    assert entries[0u64].oid_hex == "0123456789abcdef1032547698badcfe00112233"
+    assert entries[0u64].mode == 0x81A4u32
+    assert entries[0u64].size == 421u32
+    assert entries[0u64].stage == 0u8
+
+    assert entries[1u64].path == "scripts/deploy.sh"
+    assert entries[1u64].oid_hex == "deadbeefcafebabe0102030405060708090a0b0c"
+    assert entries[1u64].mode == 0x81EDu32
+    assert entries[1u64].size == 1024u32
+    assert entries[1u64].stage == 2u8
+}
+
+test "parse_git_index decodes DIRC v3 extended entry" {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("DIRC")
+    out.push_u32_be(3u32)
+    out.push_u32_be(1u32)
+
+    let start_len = out.len()
+    for _ in 0u64..6u64 {
+        out.push_u32_be(0u32)
+    }
+    out.push_u32_be(0x81A4u32) // mode
+    out.push_u32_be(0u32)      // uid
+    out.push_u32_be(0u32)      // gid
+    out.push_u32_be(77u32)     // size
+    for i in 0u64..20u64 {
+        out.push_byte(i.to_u8())
+    }
+    // v3 extended bit (0x4000) + stage 1 (0x1000) + len 9
+    out.push_u16_be(0x5009u16)
+    // 2-byte extended flags
+    out.push_u16_be(0x2000u16)
+    out.push_str("README.md")
+    let raw_len = out.len() - start_len
+    let padded_len = ((raw_len + 8u64) / 8u64) * 8u64
+    for _ in 0u64..(padded_len - raw_len) {
+        out.push_byte(0u8)
+    }
+    let buf = std.bytes.Bytes.into_vec(move out)
+
+    let entries: Vec<IndexEntry> = parse_git_index(buf.view_of()) catch {
+        e => {
+            dbg(e)
+            assert false
+            []
+        }
+    }
+    assert entries.len() == 1u64
+    assert entries[0u64].path == "README.md"
+    assert entries[0u64].size == 77u32
+    assert entries[0u64].stage == 1u8
+}
+
+test "count_git_index_entries_fast satisfies zero-heap-alloc budget" {
+    let fixture = build_v2_fixture()
+    assert count_entries_budget_probe(fixture.view_of()) == 2u32
+
+    let bad: Vec<u8> = [0x00u8, 0x01, 0x02, 0x03]
+    assert count_entries_budget_probe(bad.view_of()) == 0u32
+}
+
+test "is_protected_branch parses HEAD ref lines" {
+    let protected: Vec<str> = ["main", "master", "release"]
+    assert is_protected_branch("ref: refs/heads/main\n", protected)
+    assert is_protected_branch("ref: refs/heads/release\r\n", protected)
+    assert !is_protected_branch("ref: refs/heads/feature/clot\n", protected)
+    assert !is_protected_branch("0123456789abcdef0123456789abcdef01234567\n", protected)
+}

@@ -1,0 +1,37 @@
+/// Native libc-only filesystem helpers for clot (`chmod 0755`, `fsync` dir, fast `access`).
+/// Virtual `SimFs`/`MemFs` calls route cleanly through `std.sys.Fs` so simulation tests
+/// never touch the host filesystem.
+namespace clot
+
+pub extern service ClotFsSys {
+    fn clot_fs_chmod_exec_s(path: [u8]) -> i32 = "clot_fs_chmod_exec_s";
+    fn clot_fs_sync_dir_s(path: [u8]) -> i32 = "clot_fs_sync_dir_s";
+    fn clot_fs_exists_fast_s(path: [u8]) -> i32 = "clot_fs_exists_fast_s";
+}
+
+/// Sets mode `0755` on `path` (e.g., `.git/hooks/pre-commit`).
+/// Returns `0` on success or negated errno on failure.
+pub fn clot_fs_chmod_exec(path: str) -> i32 needs { std.sys.Fs, ClotFsSys } {
+    if !std.sys.allows_native_watch() {
+        return 0i32
+    }
+    ClotFsSys.clot_fs_chmod_exec_s(path)
+}
+
+/// Calls `fsync` on the directory descriptor for `path` for crash durability.
+/// Returns `0` on success or negated errno on failure.
+pub fn clot_fs_sync_dir(path: str) -> i32 needs { std.sys.Fs, ClotFsSys } {
+    if !std.sys.allows_native_watch() {
+        let r = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))
+        return if r is .Ok(_) { 0i32 } else { -5i32 }
+    }
+    ClotFsSys.clot_fs_sync_dir_s(path)
+}
+
+/// Fast existence check using `access(path, F_OK) == 0` on host, or `std.sys.Fs.exists` in simulation.
+pub fn clot_fs_exists_fast(path: str) -> bool needs { std.sys.Fs, ClotFsSys } {
+    if !std.sys.allows_native_watch() {
+        return (try std.sys.Fs.exists(path)).unwrap_or(false)
+    }
+    ClotFsSys.clot_fs_exists_fast_s(path) != 0i32
+}

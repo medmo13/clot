@@ -1,0 +1,13 @@
+.blood/
+target/
+/clot
+*.o
+*.so
+*.dylib
+*.dll
+*.tmp
+__pycache__/
+*.py[cod]
+.venv/
+.clot/
+bench/results/*.tmp
